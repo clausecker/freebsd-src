@@ -16,6 +16,11 @@ SUBDIR=	\
 	aibs
 .endif
 
+.if ${MACHINE_CPUARCH} == "aarch64"
+SUBDIR+= \
+	acpi_cppc
+.endif
+
 SUBDIR+= \
 	acpi_einj \
 	acpi_ged
