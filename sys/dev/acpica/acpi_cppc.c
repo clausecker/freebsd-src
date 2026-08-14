@@ -25,12 +25,13 @@
 
 /*
  * Support for Collaborative Processor Performance Control (CPPC) as
- * described by the _CPC object, ACPI spec section 8.4.6.1.  Only
- * System Memory addressed registers are supported, i.e. platforms
- * where the desired performance level is written to a shared memory
- * mailbox polled by the power management firmware.  PCC channels and
- * Functional Fixed Hardware registers are not supported; on x86 the
- * native drivers (est, hwpstate, hwpstate_intel) serve that hardware.
+ * described by the _CPC object, ACPI spec section 8.4.6.1.  System
+ * Memory addressed registers are supported, i.e. platforms where the
+ * desired performance level is written to a shared memory mailbox
+ * polled by the power management firmware, as well as PCC channels
+ * (in polled mode, through acpi_pcc.c).  Functional Fixed Hardware
+ * registers are not supported; on x86 the native drivers (est,
+ * hwpstate, hwpstate_intel) serve that hardware.
  *
  * The registers are mapped with bus_space_map() on the parent bus
  * tag rather than allocated as bus resources: the mailboxes commonly
@@ -54,6 +55,7 @@
 #include <contrib/dev/acpica/include/acpi.h>
 
 #include <dev/acpica/acpivar.h>
+#include <dev/acpica/acpi_pcc.h>
 
 #include "cpufreq_if.h"
 
@@ -79,11 +81,18 @@ ACPI_MODULE_NAME("CPPC")
 /* Levels exposed through the cpufreq(4) framework. */
 #define	CPPC_MAX_LEVELS		16
 
+/* Commands of the CPPC protocol over PCC, ACPI spec 8.4.7.1.5. */
+#define	CPPC_PCC_CMD_READ	0x00
+#define	CPPC_PCC_CMD_WRITE	0x01
+
 struct acpi_cppc_softc {
 	device_t	 dev;
 	ACPI_HANDLE	 handle;
 	bus_space_tag_t	 bst;
-	bus_space_handle_t desired_bsh; /* Desired performance mailbox. */
+	bus_space_handle_t desired_bsh; /* Desired performance mailbox... */
+	struct acpi_pcc_channel *pcc;	/* ...or its PCC channel... */
+	uint64_t	 pcc_desired_off; /* ...and offset therein. */
+	uint32_t	 pcc_last_perf;
 	int		 desired_width;	/* GAS RegisterBitWidth. */
 	uint32_t	 highest_perf;
 	uint32_t	 nominal_perf;
@@ -198,6 +207,63 @@ cppc_reg_write(bus_space_tag_t bst, bus_space_handle_t bsh, int width,
 		bus_space_write_4(bst, bsh, 0, val);
 }
 
+/*
+ * For a PCC register, the access size of the GAS holds the subspace ID
+ * and its address the offset of the register within the subspace
+ * communication space.
+ */
+static bool
+cppc_pcc_attach(struct acpi_cppc_softc *sc, ACPI_GENERIC_ADDRESS *gas)
+{
+	if (gas->BitWidth != 32 && gas->BitWidth != 64)
+		return (false);
+	sc->pcc = acpi_pcc_get_channel(gas->AccessWidth);
+	if (sc->pcc == NULL)
+		return (false);
+	sc->pcc_desired_off = gas->Address;
+	return (true);
+}
+
+/*
+ * Fetch a _CPC element that may be either an integer or a register.
+ * Registers are read through the PCC channel, refreshing the
+ * communication space with a READ command first, or with AcpiRead()
+ * for the other supported address spaces.
+ */
+static int
+cppc_get_val(struct acpi_cppc_softc *sc, ACPI_OBJECT *pkg, u_int idx,
+    uint32_t count, uint32_t *dst)
+{
+	ACPI_GENERIC_ADDRESS gas;
+	ACPI_STATUS status;
+	uint64_t val;
+	int error;
+
+	if (cppc_get_int(pkg, idx, count, dst) == 0)
+		return (0);
+	if (cppc_get_gas(pkg, idx, count, &gas) != 0 || gas.Address == 0)
+		return (EINVAL);
+	if (gas.SpaceId == ACPI_ADR_SPACE_PLATFORM_COMM) {
+		if (sc->pcc == NULL ||
+		    sc->pcc != acpi_pcc_get_channel(gas.AccessWidth))
+			return (EINVAL);
+		acpi_pcc_lock(sc->pcc);
+		error = acpi_pcc_cmd(sc->pcc, CPPC_PCC_CMD_READ);
+		if (error == 0)
+			error = acpi_pcc_read(sc->pcc, gas.Address,
+			    gas.BitWidth, &val);
+		acpi_pcc_unlock(sc->pcc);
+		if (error != 0)
+			return (error);
+	} else {
+		status = AcpiRead(&val, &gas);
+		if (ACPI_FAILURE(status))
+			return (ENXIO);
+	}
+	*dst = (uint32_t)val;
+	return (0);
+}
+
 static void
 acpi_cppc_identify(driver_t *driver, device_t parent)
 {
@@ -238,6 +304,7 @@ acpi_cppc_attach(device_t dev)
 	bus_space_handle_t enable_bsh;
 	uint32_t count, revision;
 	int error;
+	bool ok;
 
 	sc = device_get_softc(dev);
 	sc->dev = dev;
@@ -263,14 +330,37 @@ acpi_cppc_attach(device_t dev)
 	}
 
 	/*
-	 * The performance levels may each be an integer or a register.
-	 * Only constant levels are supported.
+	 * Set up the desired-performance register first: the
+	 * performance levels may be registers of the same PCC channel.
 	 */
-	if (cppc_get_int(pkg, CPPC_HIGHEST_PERF, count,
+	memset(&gas, 0, sizeof(gas));
+	ok = cppc_get_gas(pkg, CPPC_DESIRED_REG, count, &gas) == 0;
+	if (ok) {
+		if (gas.SpaceId == ACPI_ADR_SPACE_PLATFORM_COMM)
+			ok = cppc_pcc_attach(sc, &gas);
+		else
+			ok = cppc_map_gas(sc->bst, &gas,
+			    &sc->desired_bsh) == 0;
+	}
+	if (!ok) {
+		/*
+		 * Don't complain too loudly, it may just be that the
+		 * platform is using FFixedHW or an unsupported PCC
+		 * subspace type.
+		 */
+		if (bootverbose)
+			device_printf(dev, "no usable desired-performance "
+			    "register (space %d)\n", gas.SpaceId);
+		goto out;
+	}
+	sc->desired_width = gas.BitWidth;
+
+	/* The performance levels may each be an integer or a register. */
+	if (cppc_get_val(sc, pkg, CPPC_HIGHEST_PERF, count,
 	    &sc->highest_perf) != 0 ||
-	    cppc_get_int(pkg, CPPC_NOMINAL_PERF, count,
+	    cppc_get_val(sc, pkg, CPPC_NOMINAL_PERF, count,
 	    &sc->nominal_perf) != 0 ||
-	    cppc_get_int(pkg, CPPC_LOWEST_PERF, count,
+	    cppc_get_val(sc, pkg, CPPC_LOWEST_PERF, count,
 	    &sc->lowest_perf) != 0 ||
 	    sc->nominal_perf == 0 || sc->lowest_perf > sc->highest_perf) {
 		device_printf(dev, "unsupported _CPC performance levels\n");
@@ -282,29 +372,27 @@ acpi_cppc_attach(device_t dev)
 	 * units and real frequencies.
 	 * If absent the performance units are exposed as-is.
 	 */
-	if (cppc_get_int(pkg, CPPC_NOMINAL_FREQ, count,
+	if (cppc_get_val(sc, pkg, CPPC_NOMINAL_FREQ, count,
 	    &sc->nominal_mhz) != 0)
 		sc->nominal_mhz = 0;
 
-	memset(&gas, 0, sizeof(gas));
-	if (cppc_get_gas(pkg, CPPC_DESIRED_REG, count, &gas) != 0 ||
-	    cppc_map_gas(sc->bst, &gas, &sc->desired_bsh) != 0) {
-		/*
-		 * Don't complain too loudly, it may just be that the
-		 * platform is using PCC or FFixedHW.
-		 */
-		if (bootverbose)
-			device_printf(dev, "no usable desired-performance "
-			    "register (space %d)\n", gas.SpaceId);
-		goto out;
-	}
-	sc->desired_width = gas.BitWidth;
-
 	/* If the platform has a CPPC enable register, enable CPPC. */
-	if (cppc_get_gas(pkg, CPPC_ENABLE_REG, count, &gas) == 0 &&
-	    cppc_map_gas(sc->bst, &gas, &enable_bsh) == 0) {
-		cppc_reg_write(sc->bst, enable_bsh, gas.BitWidth, 1);
-		bus_space_unmap(sc->bst, enable_bsh, gas.BitWidth / 8);
+	if (cppc_get_gas(pkg, CPPC_ENABLE_REG, count, &gas) == 0) {
+		if (gas.SpaceId == ACPI_ADR_SPACE_PLATFORM_COMM) {
+			if (sc->pcc != NULL && sc->pcc ==
+			    acpi_pcc_get_channel(gas.AccessWidth)) {
+				acpi_pcc_lock(sc->pcc);
+				if (acpi_pcc_write(sc->pcc, gas.Address,
+				    gas.BitWidth, 1) == 0)
+					(void)acpi_pcc_cmd(sc->pcc,
+					    CPPC_PCC_CMD_WRITE);
+				acpi_pcc_unlock(sc->pcc);
+			}
+		} else if (cppc_map_gas(sc->bst, &gas, &enable_bsh) == 0) {
+			cppc_reg_write(sc->bst, enable_bsh, gas.BitWidth, 1);
+			bus_space_unmap(sc->bst, enable_bsh,
+			    gas.BitWidth / 8);
+		}
 	}
 
 	if (bootverbose)
@@ -328,7 +416,7 @@ acpi_cppc_detach(device_t dev)
 	sc = device_get_softc(dev);
 	if (cpufreq_unregister(dev) != 0)
 		return (EBUSY);
-	if (sc->desired_width != 0)
+	if (sc->pcc == NULL && sc->desired_width != 0)
 		bus_space_unmap(sc->bst, sc->desired_bsh,
 		    sc->desired_width / 8);
 	return (0);
@@ -399,13 +487,27 @@ static int
 acpi_cppc_set(device_t dev, const struct cf_setting *set)
 {
 	struct acpi_cppc_softc *sc;
+	uint32_t perf;
+	int error;
 
 	if (set == NULL)
 		return (EINVAL);
 	sc = device_get_softc(dev);
 
-	cppc_reg_write(sc->bst, sc->desired_bsh, sc->desired_width,
-	    cppc_mhz_to_perf(sc, set->freq));
+	perf = cppc_mhz_to_perf(sc, set->freq);
+	if (sc->pcc != NULL) {
+		acpi_pcc_lock(sc->pcc);
+		error = acpi_pcc_write(sc->pcc, sc->pcc_desired_off,
+		    sc->desired_width, perf);
+		if (error == 0)
+			error = acpi_pcc_cmd(sc->pcc, CPPC_PCC_CMD_WRITE);
+		acpi_pcc_unlock(sc->pcc);
+		if (error != 0)
+			return (error);
+		sc->pcc_last_perf = perf;
+		return (0);
+	}
+	cppc_reg_write(sc->bst, sc->desired_bsh, sc->desired_width, perf);
 	return (0);
 }
 
@@ -422,7 +524,17 @@ acpi_cppc_get(device_t dev, struct cf_setting *set)
 	memset(set, CPUFREQ_VAL_UNKNOWN, sizeof(*set));
 	set->dev = dev;
 
-	perf = cppc_reg_read(sc->bst, sc->desired_bsh, sc->desired_width);
+	/*
+	 * A zero means firmware was never asked for anything and is
+	 * running its boot default, which we cannot know.  Reading
+	 * back through a PCC channel would cost a command round-trip
+	 * for every query, so report the last request instead there.
+	 */
+	if (sc->pcc != NULL)
+		perf = sc->pcc_last_perf;
+	else
+		perf = cppc_reg_read(sc->bst, sc->desired_bsh,
+		    sc->desired_width);
 	set->freq = perf != 0 ? cppc_perf_to_mhz(sc, perf) :
 	    CPUFREQ_VAL_UNKNOWN;
 
