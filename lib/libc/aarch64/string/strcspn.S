@@ -125,7 +125,7 @@ ENTRY(__strcspn)
 	stp	x0, x1, [sp, #-16]!
 	mov	x1, x4
 
-	bl	strchrnul
+	bl	__strchrnul
 
 	ldp	x16, x17, [sp], #16	// restore stashed src
 	sub	x0, x0, x16
