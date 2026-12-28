@@ -43,6 +43,7 @@
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
 
+#include <machine/atomic.h>
 #include <machine/resource.h>
 #include <machine/vmm.h>
 #include <machine/pmap.h>
@@ -397,6 +398,17 @@ amdvi_cmd_inv_iotlb(struct amdvi_softc *softc, uint16_t devid)
 	amdvi_update_cmd_tail(softc);
 }
 #endif
+
+/* Invalidate all IOMMU caches (requires IASup). */
+static void
+amdvi_cmd_inv_all(struct amdvi_softc *softc)
+{
+	struct amdvi_cmd *cmd;
+
+	cmd = amdvi_get_cmd_tail(softc);
+	cmd->opcode = AMDVI_INV_ALL_OPCODE;
+	amdvi_update_cmd_tail(softc);
+}
 
 #ifdef notyet				/* For Interrupt Remap. */
 static void
@@ -1013,14 +1025,8 @@ amdvi_do_inv_domain(uint16_t domain_id, bool create)
 	for (i = 0; i < ivhd_count; i++) {
 		softc = device_get_softc(ivhd_devs[i]);
 		KASSERT(softc, ("softc is NULL"));
-		/*
-		 * If not present pages are cached, invalidate page after
-		 * creating domain.
-		 */
-#if 0
-		if (create && ((softc->pci_cap & AMDVI_PCI_CAP_NPCACHE) == 0))
+		if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
 			continue;
-#endif
 		amdvi_inv_domain(softc, domain_id);
 		amdvi_wait(softc);
 	}
@@ -1285,6 +1291,8 @@ static void
 amdvi_inv_device(struct amdvi_softc *softc, uint16_t devid)
 {
 	KASSERT(softc, ("softc is NULL"));
+	if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
+		return;
 
 	amdvi_cmd_inv_dte(softc, devid);
 #ifdef AMDVI_ATS_ENABLE
@@ -1337,6 +1345,7 @@ static void
 amdvi_enable(void)
 {
 	struct amdvi_ctrl *ctrl;
+	struct amdvi_domain *dom;
 	struct amdvi_softc *softc;
 	uint64_t val;
 	int i;
@@ -1347,11 +1356,15 @@ amdvi_enable(void)
 		ctrl = softc->ctrl;
 		KASSERT(ctrl, ("ctrl is NULL\n"));
 
-		val = (	AMDVI_CTRL_EN 		|
-			AMDVI_CTRL_CMD 		|
-		    	AMDVI_CTRL_ELOG 	|
-		    	AMDVI_CTRL_ELOGINT 	|
-		    	AMDVI_CTRL_INV_TO_1S);
+		val = ctrl->control;
+		val &= ~(AMDVI_CTRL_DEVTABSEG_MASK | AMDVI_CTRL_INV_MASK |
+		    AMDVI_CTRL_HTT | AMDVI_CTRL_PPW | AMDVI_CTRL_RPPW |
+		    AMDVI_CTRL_COH | AMDVI_CTRL_ISOC);
+		val |= (AMDVI_CTRL_EN |
+		    AMDVI_CTRL_CMD |
+		    AMDVI_CTRL_ELOG |
+		    AMDVI_CTRL_ELOGINT |
+		    AMDVI_CTRL_INV_TO_1S);
 
 		if (softc->ivhd_flag & IVHD_FLAG_COH)
 			val |= AMDVI_CTRL_COH;
@@ -1364,7 +1377,16 @@ amdvi_enable(void)
 		if (softc->ivhd_flag & IVHD_FLAG_ISOC)
 			val |= AMDVI_CTRL_ISOC;
 
+		atomic_thread_fence_rel();
 		ctrl->control = val;
+
+		if ((softc->ext_feature & AMDVI_EX_FEA_IASUP) != 0) {
+			amdvi_cmd_inv_all(softc);
+		} else {
+			SLIST_FOREACH(dom, &dom_head, next)
+				amdvi_inv_domain(softc, dom->id);
+		}
+		amdvi_wait(softc);
 	}
 }
 
@@ -1381,7 +1403,8 @@ amdvi_disable(void)
 		ctrl = softc->ctrl;
 		KASSERT(ctrl, ("ctrl is NULL\n"));
 
-		ctrl->control = 0;
+		ctrl->control &= ~(AMDVI_CTRL_EN | AMDVI_CTRL_CMD |
+		    AMDVI_CTRL_ELOG | AMDVI_CTRL_ELOGINT);
 	}
 }
 
