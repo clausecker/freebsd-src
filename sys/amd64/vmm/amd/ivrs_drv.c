@@ -49,6 +49,9 @@
 
 device_t *ivhd_devs;			/* IVHD or AMD-Vi device list. */
 int	ivhd_count;			/* Number of IVHD header. */
+struct ivmd_dev_cfg *ivmd_list;		/* IVMD memory range list. */
+int	ivmd_count;			/* Number of IVMD entries. */
+static int ivhd_attached;
 /*
  * Cached IVHD header list.
  * Single entry for each IVHD, filtered the legacy one.
@@ -80,7 +83,8 @@ ivrs_hdr_iterate_tbl(ivhd_iter_t iter, void *arg)
 	end = (ACPI_IVRS_HEADER *)((char *)ivrs + ivrs->Header.Length);
 
 	while (ivrs_hdr < end) {
-		if ((uint8_t *)ivrs_hdr + ivrs_hdr->Length > (uint8_t *)end) {
+		if (ivrs_hdr->Length < sizeof(*ivrs_hdr) ||
+		    (uint8_t *)ivrs_hdr + ivrs_hdr->Length > (uint8_t *)end) {
 			printf("AMD-Vi:IVHD/IVMD is corrupted, length : %d\n",
 			    ivrs_hdr->Length);
 			break;
@@ -90,15 +94,19 @@ ivrs_hdr_iterate_tbl(ivhd_iter_t iter, void *arg)
 		case IVRS_TYPE_HARDWARE_LEGACY:	/* Legacy */
 		case IVRS_TYPE_HARDWARE_EFR:
 		case IVRS_TYPE_HARDWARE_MIXED:
-			if (!iter(ivrs_hdr, arg))
+			if (!iter(ivrs_hdr, arg)) {
+				AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 				return;
+			}
 			break;
 
 		case ACPI_IVRS_TYPE_MEMORY1:
 		case ACPI_IVRS_TYPE_MEMORY2:
 		case ACPI_IVRS_TYPE_MEMORY3:
-			if (!iter(ivrs_hdr, arg))
+			if (!iter(ivrs_hdr, arg)) {
+				AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 				return;
+			}
 
 			break;
 
@@ -109,6 +117,7 @@ ivrs_hdr_iterate_tbl(ivhd_iter_t iter, void *arg)
 		ivrs_hdr = (ACPI_IVRS_HEADER *)((uint8_t *)ivrs_hdr +
 			ivrs_hdr->Length);
 	}
+	AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 }
 
 static bool
@@ -124,6 +133,72 @@ ivrs_is_ivhd(UINT8 type)
 	default:
 		return (false);
 	}
+}
+
+static bool
+ivrs_is_ivmd(UINT8 type)
+{
+
+	switch (type) {
+	case ACPI_IVRS_TYPE_MEMORY1:
+	case ACPI_IVRS_TYPE_MEMORY2:
+	case ACPI_IVRS_TYPE_MEMORY3:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+/* Count the number of AMD-Vi IVMD entries in the system. */
+static int
+ivmd_count_iter(ACPI_IVRS_HEADER *ivrs_he, void *arg)
+{
+	int *count;
+
+	count = (int *)arg;
+	if (ivrs_is_ivmd(ivrs_he->Type) &&
+	    ivrs_he->Length >= sizeof(ACPI_IVRS_MEMORY))
+		(*count)++;
+
+	return (1);
+}
+
+static int
+ivmd_populate_iter(ACPI_IVRS_HEADER *ivrs_he, void *arg)
+{
+	ACPI_IVRS_MEMORY *ivmd;
+	struct ivmd_dev_cfg *cfg;
+	int *idx;
+
+	if (!ivrs_is_ivmd(ivrs_he->Type) ||
+	    ivrs_he->Length < sizeof(ACPI_IVRS_MEMORY))
+		return (1);
+
+	ivmd = (ACPI_IVRS_MEMORY *)ivrs_he;
+	idx = (int *)arg;
+	cfg = &ivmd_list[(*idx)++];
+	cfg->pci_seg = 0;
+	cfg->type = ivmd->Header.Type;
+	cfg->flags = ivmd->Header.Flags;
+	cfg->addr = ivmd->StartAddress;
+	cfg->len = ivmd->MemoryLength;
+
+	switch (ivmd->Header.Type) {
+	case ACPI_IVRS_TYPE_MEMORY1:
+		cfg->start_id = 0;
+		cfg->end_id = PCI_NUM_DEV_MAX - 1;
+		break;
+	case ACPI_IVRS_TYPE_MEMORY2:
+		cfg->start_id = ivmd->Header.DeviceId;
+		cfg->end_id = ivmd->Header.DeviceId;
+		break;
+	case ACPI_IVRS_TYPE_MEMORY3:
+		cfg->start_id = ivmd->Header.DeviceId;
+		cfg->end_id = ivmd->AuxData;
+		break;
+	}
+
+	return (1);
 }
 
 /* Count the number of AMD-Vi devices in the system. */
@@ -176,7 +251,8 @@ ivhd_find_by_index(int idx)
 
 static void
 ivhd_dev_add_entry(struct amdvi_softc *softc, uint32_t start_id,
-    uint32_t end_id, uint8_t cfg, bool ats)
+    uint32_t end_id, uint8_t cfg, bool ats, bool ats_disabled,
+    bool has_alias, uint16_t alias_id, bool is_special)
 {
 	struct ivhd_dev_cfg *dev_cfg;
 
@@ -184,19 +260,24 @@ ivhd_dev_add_entry(struct amdvi_softc *softc, uint32_t start_id,
 	    ("Impossible case: number of dev_cfg exceeding capacity"));
 	if (softc->dev_cfg_cap == softc->dev_cfg_cnt) {
 		if (softc->dev_cfg_cap == 0)
-			softc->dev_cfg_cap = 1;
+			softc->dev_cfg_cap = 4;
 		else
-			softc->dev_cfg_cap <<= 2;
+			softc->dev_cfg_cap *= 2;
 		softc->dev_cfg = realloc(softc->dev_cfg,
 		    sizeof(*softc->dev_cfg) * softc->dev_cfg_cap, M_DEVBUF,
 		    M_WAITOK);
 	}
 
 	dev_cfg = &softc->dev_cfg[softc->dev_cfg_cnt++];
+	bzero(dev_cfg, sizeof(*dev_cfg));
 	dev_cfg->start_id = start_id;
 	dev_cfg->end_id = end_id;
 	dev_cfg->data = cfg;
 	dev_cfg->enable_ats = ats;
+	dev_cfg->ats_disabled = ats_disabled;
+	dev_cfg->has_alias = has_alias;
+	dev_cfg->alias_id = alias_id;
+	dev_cfg->is_special = is_special;
 }
 
 /*
@@ -206,32 +287,83 @@ static int
 ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 {
 	ACPI_IVRS_DE_HEADER *de;
+	ACPI_IVRS_DEVICE8A *d8a;
+	ACPI_IVRS_DEVICE8B *d8b;
+	ACPI_IVRS_DEVICE8C *d8c;
+	ACPI_IVRS_DEVICE_HID *dh;
 	uint8_t *p, *end;
+	size_t hdr_sz, len, remaining;
 	int range_start_id = -1, range_end_id = -1, i;
-	uint32_t *extended;
+	uint16_t range_alias_id = 0;
 	uint8_t all_data = 0, range_data = 0;
-	bool range_enable_ats = false, enable_ats;
+	bool range_enable_ats = false, range_ats_disabled = false;
+	bool range_has_alias = false, ats_disabled;
 
 	switch (ivhd->Header.Type) {
-		case IVRS_TYPE_HARDWARE_LEGACY:
-			p = (uint8_t *)ivhd + sizeof(ACPI_IVRS_HARDWARE1);
-			break;
+	case IVRS_TYPE_HARDWARE_LEGACY:
+		hdr_sz = sizeof(ACPI_IVRS_HARDWARE1);
+		break;
 
-		case IVRS_TYPE_HARDWARE_EFR:
-		case IVRS_TYPE_HARDWARE_MIXED:
-			p = (uint8_t *)ivhd + sizeof(ACPI_IVRS_HARDWARE2);
-			break;
+	case IVRS_TYPE_HARDWARE_EFR:
+	case IVRS_TYPE_HARDWARE_MIXED:
+		hdr_sz = sizeof(ACPI_IVRS_HARDWARE2);
+		break;
 
-		default:
-			device_printf(softc->dev,
-				"unknown type: 0x%x\n", ivhd->Header.Type);
-			return (-1);
+	default:
+		device_printf(softc->dev,
+		    "unknown type: 0x%x\n", ivhd->Header.Type);
+		return (-1);
 	}
 
+	if (ivhd->Header.Length < hdr_sz) {
+		device_printf(softc->dev, "truncated IVHD header\n");
+		return (EINVAL);
+	}
+	p = (uint8_t *)ivhd + hdr_sz;
 	end = (uint8_t *)ivhd + ivhd->Header.Length;
 
 	while (p < end) {
+		remaining = end - p;
+		if (remaining < sizeof(ACPI_IVRS_DE_HEADER)) {
+			device_printf(softc->dev,
+			    "truncated IVHD device entry header\n");
+			return (EINVAL);
+		}
 		de = (ACPI_IVRS_DE_HEADER *)p;
+
+		if (de->Type == ACPI_IVRS_TYPE_HID) {
+			if (remaining < sizeof(*dh)) {
+				device_printf(softc->dev,
+				    "truncated IVHD HID entry\n");
+				return (EINVAL);
+			}
+			dh = (ACPI_IVRS_DEVICE_HID *)p;
+			if (dh->UidLength > remaining - sizeof(*dh)) {
+				device_printf(softc->dev,
+				    "truncated IVHD HID UID\n");
+				return (EINVAL);
+			}
+			ivhd_dev_add_entry(softc, dh->Header.Id, dh->Header.Id,
+			    dh->Header.DataSetting | all_data, false, false,
+			    false, 0, true);
+			p += sizeof(*dh) + dh->UidLength;
+			continue;
+		} else if (de->Type < 0x40) {
+			len = sizeof(ACPI_IVRS_DEVICE4);
+		} else if (de->Type < 0x80) {
+			len = sizeof(ACPI_IVRS_DEVICE8A);
+			if (remaining < len) {
+				device_printf(softc->dev,
+				    "truncated 8-byte IVHD device entry\n");
+				return (EINVAL);
+			}
+		} else {
+			device_printf(softc->dev,
+			    "Variable size IVHD type 0x%x not supported\n",
+			    de->Type);
+			break;
+		}
+
 		switch (de->Type) {
 		case ACPI_IVRS_TYPE_ALL:
 			all_data = de->DataSetting;
@@ -240,17 +372,25 @@ ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 			break;
 
 		case ACPI_IVRS_TYPE_SELECT:
-		case ACPI_IVRS_TYPE_ALIAS_SELECT:
-		case ACPI_IVRS_TYPE_EXT_SELECT:
-			enable_ats = false;
-			if (de->Type == ACPI_IVRS_TYPE_EXT_SELECT) {
-				extended = (uint32_t *)(de + 1);
-				enable_ats =
-				    (*extended & IVHD_DEV_EXT_ATS_DISABLE) ?
-					false : true;
-			}
 			ivhd_dev_add_entry(softc, de->Id, de->Id,
-			    de->DataSetting | all_data, enable_ats);
+			    de->DataSetting | all_data, false, false,
+			    false, 0, false);
+			break;
+
+		case ACPI_IVRS_TYPE_ALIAS_SELECT:
+			d8a = (ACPI_IVRS_DEVICE8A *)p;
+			ivhd_dev_add_entry(softc, de->Id, de->Id,
+			    de->DataSetting | all_data, false, false,
+			    true, d8a->UsedId, false);
+			break;
+
+		case ACPI_IVRS_TYPE_EXT_SELECT:
+			d8b = (ACPI_IVRS_DEVICE8B *)p;
+			ats_disabled = (d8b->ExtendedData &
+			    ACPI_IVHD_ATS_DISABLED) != 0;
+			ivhd_dev_add_entry(softc, de->Id, de->Id,
+			    de->DataSetting | all_data, !ats_disabled,
+			    ats_disabled, false, 0, false);
 			break;
 
 		case ACPI_IVRS_TYPE_START:
@@ -263,11 +403,19 @@ ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 			}
 			range_start_id = de->Id;
 			range_data = de->DataSetting;
-			if (de->Type == ACPI_IVRS_TYPE_EXT_START) {
-				extended = (uint32_t *)(de + 1);
-				range_enable_ats =
-				    (*extended & IVHD_DEV_EXT_ATS_DISABLE) ?
-					false : true;
+			range_enable_ats = false;
+			range_ats_disabled = false;
+			range_has_alias = false;
+			range_alias_id = 0;
+			if (de->Type == ACPI_IVRS_TYPE_ALIAS_START) {
+				d8a = (ACPI_IVRS_DEVICE8A *)p;
+				range_has_alias = true;
+				range_alias_id = d8a->UsedId;
+			} else if (de->Type == ACPI_IVRS_TYPE_EXT_START) {
+				d8b = (ACPI_IVRS_DEVICE8B *)p;
+				range_ats_disabled = (d8b->ExtendedData &
+				    ACPI_IVHD_ATS_DISABLED) != 0;
+				range_enable_ats = !range_ats_disabled;
 			}
 			break;
 
@@ -284,34 +432,36 @@ ivhd_dev_parse(ACPI_IVRS_HARDWARE1 *ivhd, struct amdvi_softc *softc)
 				return (EINVAL);
 			}
 			ivhd_dev_add_entry(softc, range_start_id, range_end_id,
-			    range_data | all_data, range_enable_ats);
+			    range_data | all_data, range_enable_ats,
+			    range_ats_disabled, range_has_alias,
+			    range_alias_id, false);
 			range_start_id = range_end_id = -1;
 			range_data = 0;
-			all_data = 0;
+			range_enable_ats = false;
+			range_ats_disabled = false;
+			range_has_alias = false;
+			range_alias_id = 0;
 			break;
 
 		case ACPI_IVRS_TYPE_PAD4:
+		case ACPI_IVRS_TYPE_PAD8:
 			break;
 
 		case ACPI_IVRS_TYPE_SPECIAL:
 			/* HPET or IOAPIC */
+			d8c = (ACPI_IVRS_DEVICE8C *)p;
+			ivhd_dev_add_entry(softc, d8c->UsedId, d8c->UsedId,
+			    d8c->Header.DataSetting | all_data, false, false,
+			    false, 0, true);
 			break;
+
 		default:
-			if ((de->Type < 5) ||
-			    (de->Type >= ACPI_IVRS_TYPE_PAD8))
-				device_printf(softc->dev,
-				    "Unknown dev entry:0x%x\n", de->Type);
+			device_printf(softc->dev,
+			    "Unknown dev entry:0x%x\n", de->Type);
+			break;
 		}
 
-		if (de->Type < 0x40)
-			p += sizeof(ACPI_IVRS_DEVICE4);
-		else if (de->Type < 0x80)
-			p += sizeof(ACPI_IVRS_DEVICE8A);
-		else {
-			printf("Variable size IVHD type 0x%x not supported\n",
-			    de->Type);
-			break;
-		}
+		p += len;
 	}
 
 	return (0);
@@ -347,7 +497,7 @@ ivhd_identify(driver_t *driver, device_t parent)
 	ACPI_TABLE_IVRS *ivrs;
 	ACPI_IVRS_HARDWARE1 *ivhd;
 	ACPI_STATUS status;
-	int i, j, count = 0;
+	int i, j, count = 0, md_count = 0, md_idx = 0;
 	uint32_t ivrs_ivinfo;
 
 	if (acpi_disabled("ivhd"))
@@ -358,10 +508,12 @@ ivhd_identify(driver_t *driver, device_t parent)
 		return;
 
 	if (ivrs->Header.Length == 0) {
+		AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 		return;
 	}
 
 	ivrs_ivinfo = ivrs->Info;
+	AcpiPutTable((ACPI_TABLE_HEADER *)ivrs);
 	printf("AMD-Vi: IVRS Info VAsize = %d PAsize = %d GVAsize = %d"
 	       " flags:%b\n",
 		REG_BITS(ivrs_ivinfo, 21, 15), REG_BITS(ivrs_ivinfo, 14, 8),
@@ -371,6 +523,14 @@ ivhd_identify(driver_t *driver, device_t parent)
 	ivrs_hdr_iterate_tbl(ivhd_count_iter, &count);
 	if (!count)
 		return;
+
+	ivrs_hdr_iterate_tbl(ivmd_count_iter, &md_count);
+	if (md_count > 0) {
+		ivmd_list = malloc(sizeof(*ivmd_list) * md_count, M_DEVBUF,
+		    M_WAITOK | M_ZERO);
+		ivrs_hdr_iterate_tbl(ivmd_populate_iter, &md_idx);
+		ivmd_count = md_idx;
+	}
 
 	ivhd_hdrs = malloc(sizeof(void *) * count, M_DEVBUF,
 		M_WAITOK | M_ZERO);
@@ -697,6 +857,7 @@ ivhd_attach(device_t dev)
 		goto fail;
 	}
 
+	ivhd_attached++;
 	return (0);
 
 fail:
@@ -722,6 +883,17 @@ ivhd_detach(device_t dev)
 
 	amdvi_teardown_hw(softc);
 	free(softc->dev_cfg, M_DEVBUF);
+	softc->dev_cfg = NULL;
+	if (--ivhd_attached == 0) {
+		free(ivmd_list, M_DEVBUF);
+		ivmd_list = NULL;
+		ivmd_count = 0;
+		free(ivhd_hdrs, M_DEVBUF);
+		ivhd_hdrs = NULL;
+		free(ivhd_devs, M_DEVBUF);
+		ivhd_devs = NULL;
+		ivhd_count = 0;
+	}
 	return (0);
 }
 

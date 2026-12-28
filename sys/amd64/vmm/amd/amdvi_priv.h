@@ -199,8 +199,7 @@ struct amdvi_ctrl {
 		uint8_t	 len:4;
 		uint8_t  :4;
 	} event;
-	uint16_t control :13;
-	uint64_t	 :51;
+	uint64_t control;
 	struct {
 		uint8_t	 enable:1;
 		uint8_t	 allow:1;
@@ -300,14 +299,18 @@ CTASSERT(sizeof(struct amdvi_ctrl) == AMDVI_MMIO_V1_SIZE);
 #define AMDVI_CTRL_GTE		BIT(16)	/* Guest translation enable. */
 #define AMDVI_CTRL_GAE		BIT(17)	/* Guest APIC enable. */
 
-/* Invalidation timeout. */
-#define AMDVI_CTRL_INV_NO_TO	0	/* No timeout. */
-#define AMDVI_CTRL_INV_TO_1ms	1	/* 1 ms */
-#define AMDVI_CTRL_INV_TO_10ms	2	/* 10 ms */
-#define AMDVI_CTRL_INV_TO_100ms	3	/* 100 ms */
-#define AMDVI_CTRL_INV_TO_1S	4	/* 1 second */
-#define AMDVI_CTRL_INV_TO_10S	5	/* 10 second */
-#define AMDVI_CTRL_INV_TO_100S	6	/* 100 second */
+/* Invalidation timeout (bits [7:5] of control register). */
+#define AMDVI_CTRL_INV_MASK	(7ULL << 5)
+#define AMDVI_CTRL_INV_NO_TO	(0ULL << 5)	/* No timeout. */
+#define AMDVI_CTRL_INV_TO_1ms	(1ULL << 5)	/* 1 ms */
+#define AMDVI_CTRL_INV_TO_10ms	(2ULL << 5)	/* 10 ms */
+#define AMDVI_CTRL_INV_TO_100ms	(3ULL << 5)	/* 100 ms */
+#define AMDVI_CTRL_INV_TO_1S	(4ULL << 5)	/* 1 second */
+#define AMDVI_CTRL_INV_TO_10S	(5ULL << 5)	/* 10 second */
+#define AMDVI_CTRL_INV_TO_100S	(6ULL << 5)	/* 100 second */
+
+/* Device table segmentation (bits [36:34] of control register). */
+#define AMDVI_CTRL_DEVTABSEG_MASK	(7ULL << 34)
 
 /*
  * Max number of PCI devices.
@@ -347,7 +350,22 @@ struct ivhd_dev_cfg {
 	uint32_t end_id;
 	uint8_t	 data;			/* Device configuration. */
 	bool	 enable_ats;		/* ATS enabled for the device. */
+	bool	 ats_disabled;		/* ATS explicitly disabled by BIOS. */
+	bool	 has_alias;		/* Uses alias initiator RID. */
+	bool	 is_special;		/* Non-PCI initiator (IOAPIC/HPET/HID). */
+	uint16_t alias_id;		/* Alias initiator RID (UsedId). */
 	int	 ats_qlen;		/* ATS invalidation queue depth. */
+};
+
+/* ACPI IVMD */
+struct ivmd_dev_cfg {
+	uint16_t pci_seg;
+	uint8_t	 type;			/* ACPI_IVRS_TYPE_MEMORY1/2/3 */
+	uint8_t	 flags;			/* ACPI_IVMD_* */
+	uint16_t start_id;
+	uint16_t end_id;
+	uint64_t addr;
+	uint64_t len;
 };
 
 struct amdvi_domain {

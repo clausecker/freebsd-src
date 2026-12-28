@@ -516,6 +516,8 @@ vm_iommu_map(struct vm *vm)
 	}
 
 	error = iommu_invalidate_tlb(iommu_host_domain());
+	if (error == 0)
+		error = iommu_invalidate_tlb(vm->iommu);
 	return (error);
 }
 

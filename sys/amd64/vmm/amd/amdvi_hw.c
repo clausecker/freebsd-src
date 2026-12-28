@@ -43,6 +43,7 @@
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
 
+#include <machine/atomic.h>
 #include <machine/resource.h>
 #include <machine/vmm.h>
 #include <machine/pmap.h>
@@ -71,8 +72,9 @@ static void amdvi_print_dev_cap(struct amdvi_softc *softc);
 MALLOC_DEFINE(M_AMDVI, "amdvi", "amdvi");
 
 extern device_t *ivhd_devs;
-
 extern int ivhd_count;
+extern struct ivmd_dev_cfg *ivmd_list;
+extern int ivmd_count;
 SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, count, CTLFLAG_RDTUN, &ivhd_count,
     0, NULL);
 
@@ -81,15 +83,12 @@ SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, enable, CTLFLAG_RDTUN,
     &amdvi_enable_user, 0, NULL);
 TUNABLE_INT("hw.vmm.amdvi_enable", &amdvi_enable_user);
 
-#ifdef AMDVI_ATS_ENABLE
-/* XXX: ATS is not tested. */
 static int amdvi_enable_iotlb = 1;
 SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, iotlb_enabled, CTLFLAG_RDTUN,
     &amdvi_enable_iotlb, 0, NULL);
 TUNABLE_INT("hw.vmm.enable_iotlb", &amdvi_enable_iotlb);
-#endif
 
-static int amdvi_host_ptp = 1;	/* Use page tables for host. */
+static int amdvi_host_ptp = 0;	/* Use 1:1 identity pass-through for host. */
 SYSCTL_INT(_hw_vmm_amdvi, OID_AUTO, host_ptp, CTLFLAG_RDTUN,
     &amdvi_host_ptp, 0, NULL);
 TUNABLE_INT("hw.vmm.amdvi.host_ptp", &amdvi_host_ptp);
@@ -111,12 +110,16 @@ SYSCTL_UINT(_hw_vmm_amdvi, OID_AUTO, domain_id, CTLFLAG_RD,
     &amdvi_dom_id, 0, NULL);
 /*
  * Device table entry.
- * Bus(256) x Dev(32) x Fun(8) x DTE(256 bits or 32 bytes).
- *	= 256 * 2 * PAGE_SIZE.
+ * Bus(256) x Dev(32) x Fun(8) x DTE(256 bits or 32 bytes)
+ *	= 256 * 2 * PAGE_SIZE (2 MiB physically contiguous).
+ * Allocated via contigmalloc(9) so runtime kldload of vmm.ko never
+ * backs the 2 MiB table with non-contiguous module .bss pages.
  */
-static struct amdvi_dte amdvi_dte[PCI_NUM_DEV_MAX] __aligned(PAGE_SIZE);
 CTASSERT(PCI_NUM_DEV_MAX == 0x10000);
-CTASSERT(sizeof(amdvi_dte) == 0x200000);
+#define	AMDVI_DTE_TABLE_SIZE	(sizeof(struct amdvi_dte) * PCI_NUM_DEV_MAX)
+CTASSERT(AMDVI_DTE_TABLE_SIZE == 0x200000);
+static struct amdvi_dte *amdvi_dte;
+static int amdvi_dte_refs;
 
 static SLIST_HEAD (, amdvi_domain) dom_head;
 
@@ -129,36 +132,34 @@ amdvi_pci_read(struct amdvi_softc *softc, int off)
 	    off, 4));
 }
 
-#ifdef AMDVI_ATS_ENABLE
-/* XXX: Should be in pci.c */
 /*
- * Check if device has ATS capability and its enabled.
+ * Check if device has ATS capability and it is enabled.
  * If ATS is absent or disabled, return (-1), otherwise ATS
  * queue length.
  */
+#define	PCIM_ATS_EN	BIT(31)
 static int
-amdvi_find_ats_qlen(uint16_t devid)
+amdvi_find_ats_qlen(struct amdvi_softc *softc, uint16_t devid)
 {
 	device_t dev;
 	uint32_t off, cap;
 	int qlen = -1;
 
-	dev = pci_find_bsf(PCI_RID2BUS(devid), PCI_RID2SLOT(devid),
-			   PCI_RID2FUNC(devid));
-
-	if (!dev) {
+	dev = pci_find_dbsf(softc->pci_seg, PCI_RID2BUS(devid),
+	    PCI_RID2SLOT(devid), PCI_RID2FUNC(devid));
+	if (dev == NULL)
 		return (-1);
-	}
-#define PCIM_ATS_EN	BIT(31)
 
 	if (pci_find_extcap(dev, PCIZ_ATS, &off) == 0) {
 		cap = pci_read_config(dev, off + 4, 4);
 		qlen = (cap & 0x1F);
 		qlen = qlen ? qlen : 32;
-		printf("AMD-Vi: PCI device %d.%d.%d ATS %s qlen=%d\n",
-		       RID2PCI_STR(devid),
-		       (cap & PCIM_ATS_EN) ? "enabled" : "Disabled",
-		       qlen);
+		if (bootverbose) {
+			printf("AMD-Vi: PCI device %d.%d.%d ATS %s qlen=%d\n",
+			    RID2PCI_STR(devid),
+			    (cap & PCIM_ATS_EN) ? "enabled" : "disabled",
+			    qlen);
+		}
 		qlen = (cap & PCIM_ATS_EN) ? qlen : -1;
 	}
 
@@ -166,55 +167,42 @@ amdvi_find_ats_qlen(uint16_t devid)
 }
 
 /*
- * Check if an endpoint device support device IOTLB or ATS.
+ * Check if an endpoint device supports device IOTLB or ATS.
  */
 static inline bool
 amdvi_dev_support_iotlb(struct amdvi_softc *softc, uint16_t devid)
 {
 	struct ivhd_dev_cfg *cfg;
 	int qlen, i;
-	bool pci_ats, ivhd_ats;
 
-	qlen = amdvi_find_ats_qlen(devid);
+	KASSERT(softc != NULL, ("softc is NULL"));
+	if (!softc->iotlb)
+		return (false);
+
+	qlen = amdvi_find_ats_qlen(softc, devid);
 	if (qlen < 0)
 		return (false);
 
-	KASSERT(softc, ("softc is NULL"));
 	cfg = softc->dev_cfg;
-
-	ivhd_ats = false;
-	for (i = 0; i < softc->dev_cfg_cnt; i++) {
-		if ((cfg->start_id <= devid) && (cfg->end_id >= devid)) {
-			ivhd_ats = cfg->enable_ats;
-			break;
-		}
-		cfg++;
+	for (i = 0; i < softc->dev_cfg_cnt; i++, cfg++) {
+		if (cfg->start_id <= devid && devid <= cfg->end_id &&
+		    cfg->ats_disabled)
+			return (false);
 	}
 
-	pci_ats = (qlen < 0) ? false : true;
-	if (pci_ats != ivhd_ats)
-		device_printf(softc->dev,
-		    "BIOS bug: mismatch in ATS setting for %d.%d.%d,"
-		    "ATS inv qlen = %d\n", RID2PCI_STR(devid), qlen);
-
-	/* Ignore IVRS setting and respect PCI setting. */
-	return (pci_ats);
+	return (true);
 }
-#endif
 
 /* Enable IOTLB support for IOMMU if its supported. */
 static inline void
 amdvi_hw_enable_iotlb(struct amdvi_softc *softc)
 {
-#ifndef AMDVI_ATS_ENABLE
-	softc->iotlb = false;
-#else
 	bool supported;
 
-	supported = (softc->ivhd_flag & IVHD_FLAG_IOTLB) ? true : false;
+	supported = (softc->ivhd_flag & IVHD_FLAG_IOTLB) != 0;
 
-	if (softc->pci_cap & AMDVI_PCI_CAP_IOTLB) {
-		if (!supported)
+	if ((softc->pci_cap & AMDVI_PCI_CAP_IOTLB) != 0) {
+		if (!supported && bootverbose)
 			device_printf(softc->dev, "IOTLB disabled by BIOS.\n");
 
 		if (supported && !amdvi_enable_iotlb) {
@@ -225,8 +213,6 @@ amdvi_hw_enable_iotlb(struct amdvi_softc *softc)
 		supported = false;
 
 	softc->iotlb = supported;
-
-#endif
 }
 
 static int
@@ -234,14 +220,13 @@ amdvi_init_cmd(struct amdvi_softc *softc)
 {
 	struct amdvi_ctrl *ctrl = softc->ctrl;
 
-	ctrl->cmd.len = 8;	/* Use 256 command buffer entries. */
+	ctrl->cmd.len = 9;	/* Use 512 command buffer entries (8 KiB). */
 	softc->cmd_max = 1 << ctrl->cmd.len;
 
-	softc->cmd = malloc(sizeof(struct amdvi_cmd) *
-	    softc->cmd_max, M_AMDVI, M_WAITOK | M_ZERO);
-
-	if ((uintptr_t)softc->cmd & PAGE_MASK)
-		panic("AMDVi: Command buffer not aligned on page boundary.");
+	softc->cmd = contigmalloc(sizeof(struct amdvi_cmd) * softc->cmd_max,
+	    M_AMDVI, M_WAITOK | M_ZERO, 0, ~0UL, PAGE_SIZE, 0);
+	if (softc->cmd == NULL)
+		return (ENOMEM);
 
 	ctrl->cmd.base = vtophys(softc->cmd) / PAGE_SIZE;
 	/*
@@ -364,8 +349,7 @@ amdvi_cmd_inv_iommu_pages(struct amdvi_softc *softc, uint16_t domain_id,
 	amdvi_update_cmd_tail(softc);
 }
 
-#ifdef AMDVI_ATS_ENABLE
-/* Invalidate device IOTLB. */
+/* Invalidate device IOTLB (AMD IOMMU spec section 3.3.4). */
 static void
 amdvi_cmd_inv_iotlb(struct amdvi_softc *softc, uint16_t devid)
 {
@@ -375,25 +359,33 @@ amdvi_cmd_inv_iotlb(struct amdvi_softc *softc, uint16_t devid)
 	if (!softc->iotlb)
 		return;
 
-	qlen = amdvi_find_ats_qlen(devid);
-	if (qlen < 0) {
-		panic("AMDVI: Invalid ATS qlen(%d) for device %d.%d.%d\n",
-		      qlen, RID2PCI_STR(devid));
-	}
+	qlen = amdvi_find_ats_qlen(softc, devid);
+	if (qlen < 0)
+		return;
+
 	cmd = amdvi_get_cmd_tail(softc);
 
 #ifdef AMDVI_DEBUG_CMD
-	device_printf(softc->dev, "Invalidate IOTLB devID 0x%x"
-		      " Qlen:%d\n", devid, qlen);
+	device_printf(softc->dev, "Invalidate IOTLB devID 0x%x Qlen:%d\n",
+	    devid, qlen);
 #endif
 	cmd->opcode = AMDVI_INVD_IOTLB_OPCODE;
-	cmd->word0 = devid;
-	cmd->word1 = qlen;
-	cmd->addr = AMDVI_INVD_IOTLB_ALL_ADDR |
-		AMDVI_INVD_IOTLB_S;
+	cmd->word0 = devid | ((uint32_t)(qlen & 0xff) << 24);
+	cmd->word1 = devid;
+	cmd->addr = AMDVI_INVD_IOTLB_ALL_ADDR | AMDVI_INVD_IOTLB_S;
 	amdvi_update_cmd_tail(softc);
 }
-#endif
+
+/* Invalidate all IOMMU caches (requires IASup). */
+static void
+amdvi_cmd_inv_all(struct amdvi_softc *softc)
+{
+	struct amdvi_cmd *cmd;
+
+	cmd = amdvi_get_cmd_tail(softc);
+	cmd->opcode = AMDVI_INV_ALL_OPCODE;
+	amdvi_update_cmd_tail(softc);
+}
 
 #ifdef notyet				/* For Interrupt Remap. */
 static void
@@ -517,12 +509,11 @@ amdvi_init_event(struct amdvi_softc *softc)
 	ctrl = softc->ctrl;
 	ctrl->event.len = 8;
 	softc->event_max = 1 << ctrl->event.len;
-	softc->event = malloc(sizeof(struct amdvi_event) *
-	    softc->event_max, M_AMDVI, M_WAITOK | M_ZERO);
-	if ((uintptr_t)softc->event & PAGE_MASK) {
-		device_printf(softc->dev, "Event buffer not aligned on page.");
-		return (false);
-	}
+	softc->event = contigmalloc(sizeof(struct amdvi_event) *
+	    softc->event_max, M_AMDVI, M_WAITOK | M_ZERO, 0, ~0UL,
+	    PAGE_SIZE, 0);
+	if (softc->event == NULL)
+		return (ENOMEM);
 	ctrl->event.base = vtophys(softc->event) / PAGE_SIZE;
 
 	/* Reset the pointers. */
@@ -700,10 +691,36 @@ static int
 amdvi_init_dte(struct amdvi_softc *softc)
 {
 	struct amdvi_ctrl *ctrl;
+	int i;
+
+	if (amdvi_dte == NULL) {
+		amdvi_dte = contigmalloc(AMDVI_DTE_TABLE_SIZE, M_AMDVI,
+		    M_WAITOK | M_ZERO, 0, ~0UL, PAGE_SIZE, 0);
+		if (amdvi_dte == NULL)
+			return (ENOMEM);
+	}
+	amdvi_dte_refs++;
 
 	ctrl = softc->ctrl;
 	ctrl->dte.base = vtophys(amdvi_dte) / PAGE_SIZE;
 	ctrl->dte.size = 0x1FF;		/* 2MB device table. */
+
+	/* Configure IOMMU exclusion range if requested by ACPI IVMD. */
+	for (i = 0; i < ivmd_count; i++) {
+		if (ivmd_list[i].pci_seg == softc->pci_seg &&
+		    (ivmd_list[i].flags & ACPI_IVMD_EXCLUSION_RANGE) != 0 &&
+		    ivmd_list[i].len > 0) {
+			uint64_t start = trunc_page(ivmd_list[i].addr);
+			uint64_t end = round_page(ivmd_list[i].addr +
+			    ivmd_list[i].len);
+
+			ctrl->excl.base = start >> PAGE_SHIFT;
+			ctrl->excl.limit = (end - PAGE_SIZE) >> PAGE_SHIFT;
+			ctrl->excl.allow = 1;
+			ctrl->excl.enable = 1;
+			break;
+		}
+	}
 
 	return (0);
 }
@@ -886,27 +903,40 @@ amdvi_setup_hw(struct amdvi_softc *softc)
 
 	dev = softc->dev;
 
-	amdvi_hw_enable_iotlb(softc);
-
 	amdvi_print_dev_cap(softc);
 
 	if ((status = amdvi_print_pci_cap(dev)) != 0) {
 		device_printf(dev, "PCI capability.\n");
 		return (status);
 	}
+	amdvi_hw_enable_iotlb(softc);
 	if ((status = amdvi_init_cmd(softc)) != 0) {
 		device_printf(dev, "Couldn't configure command buffer.\n");
 		return (status);
 	}
 	if ((status = amdvi_init_event(softc)) != 0) {
 		device_printf(dev, "Couldn't configure event buffer.\n");
+		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
 		return (status);
 	}
 	if ((status = amdvi_init_dte(softc)) != 0) {
 		device_printf(dev, "Couldn't configure device table.\n");
+		free(softc->event, M_AMDVI);
+		softc->event = NULL;
+		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
 		return (status);
 	}
 	if ((status = amdvi_alloc_intr_resources(softc)) != 0) {
+		if (--amdvi_dte_refs == 0) {
+			free(amdvi_dte, M_AMDVI);
+			amdvi_dte = NULL;
+		}
+		free(softc->event, M_AMDVI);
+		softc->event = NULL;
+		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
 		return (status);
 	}
 	amdvi_add_sysctl(softc);
@@ -925,11 +955,20 @@ amdvi_teardown_hw(struct amdvi_softc *softc)
 	 */
 	amdvi_free_evt_intr_res(dev);
 
-	if (softc->cmd)
+	if (softc->cmd) {
 		free(softc->cmd, M_AMDVI);
+		softc->cmd = NULL;
+	}
 
-	if (softc->event)
+	if (softc->event) {
 		free(softc->event, M_AMDVI);
+		softc->event = NULL;
+	}
+
+	if (amdvi_dte_refs > 0 && --amdvi_dte_refs == 0) {
+		free(amdvi_dte, M_AMDVI);
+		amdvi_dte = NULL;
+	}
 
 	return (0);
 }
@@ -980,23 +1019,21 @@ amdvi_do_inv_domain(uint16_t domain_id, bool create)
 	for (i = 0; i < ivhd_count; i++) {
 		softc = device_get_softc(ivhd_devs[i]);
 		KASSERT(softc, ("softc is NULL"));
-		/*
-		 * If not present pages are cached, invalidate page after
-		 * creating domain.
-		 */
-#if 0
-		if (create && ((softc->pci_cap & AMDVI_PCI_CAP_NPCACHE) == 0))
+		if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
 			continue;
-#endif
 		amdvi_inv_domain(softc, domain_id);
 		amdvi_wait(softc);
 	}
 }
 
+static uint64_t amdvi_update_mapping(struct amdvi_domain *domain,
+    vm_paddr_t gpa, vm_paddr_t hpa, uint64_t size, bool create);
+
 static void *
 amdvi_create_domain(vm_paddr_t maxaddr)
 {
 	struct amdvi_domain *dom;
+	int i;
 
 	dom = malloc(sizeof(struct amdvi_domain), M_AMDVI, M_ZERO | M_WAITOK);
 	dom->id = amdvi_domainId();
@@ -1005,12 +1042,33 @@ amdvi_create_domain(vm_paddr_t maxaddr)
 	printf("Created domain #%d\n", dom->id);
 #endif
 	/*
-	 * Host domain(#0) don't create translation table.
+	 * Host domain(#0) uses 1:1 hardware pass-through (Mode=0) unless
+	 * hw.vmm.amdvi.host_ptp=1 is explicitly set.
 	 */
 	if (dom->id || amdvi_host_ptp)
 		dom->ptp = malloc(PAGE_SIZE, M_AMDVI, M_WAITOK | M_ZERO);
 
 	dom->ptp_level = amdvi_ptp_level;
+
+	/*
+	 * If host domain uses page tables, ensure all ACPI IVMD unity/RW
+	 * regions (e.g. BIOS-reserved APU UMA carveouts above Maxmem) are
+	 * identity-mapped.
+	 */
+	if (dom->id == 0 && dom->ptp != NULL) {
+		for (i = 0; i < ivmd_count; i++) {
+			if ((ivmd_list[i].flags & (ACPI_IVMD_UNITY |
+			    ACPI_IVMD_READ | ACPI_IVMD_WRITE)) != 0 &&
+			    ivmd_list[i].len > 0) {
+				vm_paddr_t base = trunc_page(ivmd_list[i].addr);
+				vm_paddr_t end = round_page(ivmd_list[i].addr +
+				    ivmd_list[i].len);
+
+				(void)amdvi_update_mapping(dom, base, base,
+				    end - base, true);
+			}
+		}
+	}
 
 	amdvi_do_inv_domain(dom->id, true);
 	SLIST_INSERT_HEAD(&dom_head, dom, next);
@@ -1204,6 +1262,73 @@ amdvi_find_iommu(uint16_t devid)
 	return (NULL);
 }
 
+static void
+amdvi_lookup_dev_cfg(struct amdvi_softc *softc, uint16_t devid, uint8_t *datap,
+    bool *has_aliasp, uint16_t *alias_idp)
+{
+	struct ivhd_dev_cfg *cfg;
+	uint16_t alias_id = 0;
+	uint8_t data = 0;
+	bool has_alias = false, exact_alias = false;
+	int i;
+
+	cfg = softc->dev_cfg;
+	for (i = 0; i < softc->dev_cfg_cnt; i++, cfg++) {
+		if (devid < cfg->start_id || devid > cfg->end_id)
+			continue;
+		data |= cfg->data;
+		if (cfg->has_alias) {
+			if (cfg->start_id == cfg->end_id) {
+				has_alias = true;
+				exact_alias = true;
+				alias_id = cfg->alias_id;
+			} else if (!exact_alias) {
+				has_alias = true;
+				alias_id = cfg->alias_id;
+			}
+		}
+	}
+	*datap = data;
+	*has_aliasp = has_alias;
+	*alias_idp = alias_id;
+}
+
+static bool
+amdvi_dev_allow_ex(struct amdvi_softc *softc, uint16_t devid)
+{
+	int i;
+
+	for (i = 0; i < ivmd_count; i++) {
+		if (ivmd_list[i].pci_seg == softc->pci_seg &&
+		    (ivmd_list[i].flags & ACPI_IVMD_EXCLUSION_RANGE) != 0 &&
+		    devid >= ivmd_list[i].start_id &&
+		    devid <= ivmd_list[i].end_id)
+			return (true);
+	}
+	return (false);
+}
+
+static void
+amdvi_write_one_dte(uint16_t devid, const struct amdvi_dte *src)
+{
+	struct amdvi_dte *dst;
+	struct amdvi_dte tmp;
+
+	dst = &amdvi_dte[devid];
+	dst->dt_valid = 0;
+	atomic_thread_fence_rel();
+
+	tmp = *src;
+	tmp.dt_valid = 0;
+	*dst = tmp;
+	atomic_thread_fence_rel();
+
+	if (src->dt_valid) {
+		dst->dt_valid = 1;
+		atomic_thread_fence_rel();
+	}
+}
+
 /*
  * Set-up device table entry.
  * IOMMU spec Rev 2.0, section 3.2.2.2, some of the fields must
@@ -1213,51 +1338,77 @@ static void
 amdvi_set_dte(struct amdvi_domain *domain, struct amdvi_softc *softc,
     uint16_t devid, bool enable)
 {
-	struct amdvi_dte* temp;
+	struct amdvi_dte dte;
+	uint16_t alias_id = 0;
+	uint8_t cfg_data = 0;
+	bool has_alias = false;
 
 	KASSERT(domain, ("domain is NULL for pci_rid:0x%x\n", devid));
 	KASSERT(softc, ("softc is NULL for pci_rid:0x%x\n", devid));
 
-	temp = &amdvi_dte[devid];
+	bzero(&dte, sizeof(dte));
+	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
 
-#ifdef AMDVI_ATS_ENABLE
+	/* Apply BIOS interrupt & system-management pass-through hints. */
+	dte.init_pass = (cfg_data & ACPI_IVHD_INIT_PASS) != 0;
+	dte.extintr_pass = (cfg_data & ACPI_IVHD_EINT_PASS) != 0;
+	dte.nmi_pass = (cfg_data & ACPI_IVHD_NMI_PASS) != 0;
+	dte.sysmgmt = (cfg_data & ACPI_IVHD_SYSTEM_MGMT) >> 4;
+	dte.lint0_pass = (cfg_data & ACPI_IVHD_LINT0_PASS) != 0;
+	dte.lint1_pass = (cfg_data & ACPI_IVHD_LINT1_PASS) != 0;
+
+	if (amdvi_dev_allow_ex(softc, devid))
+		dte.allow_ex = 1;
+
 	/* If IOMMU and device support IOTLB, enable it. */
-	if (amdvi_dev_support_iotlb(softc, devid) && softc->iotlb)
-		temp->iotlb_enable = 1;
-#endif
+	if (enable && amdvi_dev_support_iotlb(softc, devid))
+		dte.iotlb_enable = 1;
 
 	/* Avoid duplicate I/O faults. */
-	temp->sup_second_io_fault = 1;
-	temp->sup_all_io_fault = amdvi_disable_io_fault;
+	dte.sup_second_io_fault = 1;
+	dte.sup_all_io_fault = amdvi_disable_io_fault;
 
-	temp->dt_valid = 1;
-	temp->domain_id = domain->id;
+	dte.dt_valid = 1;
+	dte.domain_id = domain->id;
+	/*
+	 * Keep TV=1 in both enabled and disabled states:
+	 * - enable && domain->ptp != NULL: host page tables active (Mode=4).
+	 * - enable && domain->ptp == NULL: 1:1 pass-through (Mode=0, IR=IW=1).
+	 * - !enable: all DMA blocked (Mode=0, IR=IW=0).
+	 */
+	dte.pt_valid = 1;
 
 	if (enable) {
-		if (domain->ptp) {
-			temp->pt_base = vtophys(domain->ptp) >> 12;
-			temp->pt_level = amdvi_ptp_level;
+		if (domain->ptp != NULL) {
+			dte.pt_base = vtophys(domain->ptp) >> 12;
+			dte.pt_level = domain->ptp_level;
 		}
-		/*
-		 * XXX: Page table valid[TV] bit must be set even if host domain
-		 * page tables are not enabled.
-		 */
-		temp->pt_valid = 1;
-		temp->read_allow = 1;
-		temp->write_allow = 1;
+		dte.read_allow = 1;
+		dte.write_allow = 1;
 	}
+
+	amdvi_write_one_dte(devid, &dte);
+	if (has_alias && alias_id != devid)
+		amdvi_write_one_dte(alias_id, &dte);
 }
 
 static void
 amdvi_inv_device(struct amdvi_softc *softc, uint16_t devid)
 {
-	KASSERT(softc, ("softc is NULL"));
+	uint16_t alias_id = 0;
+	uint8_t cfg_data = 0;
+	bool has_alias = false;
 
+	KASSERT(softc, ("softc is NULL"));
+	if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
+		return;
+
+	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
 	amdvi_cmd_inv_dte(softc, devid);
-#ifdef AMDVI_ATS_ENABLE
+	if (has_alias && alias_id != devid)
+		amdvi_cmd_inv_dte(softc, alias_id);
 	if (amdvi_dev_support_iotlb(softc, devid))
 		amdvi_cmd_inv_iotlb(softc, devid);
-#endif
 	amdvi_wait(softc);
 }
 
@@ -1266,6 +1417,7 @@ amdvi_add_device(void *arg, device_t dev __unused, uint16_t devid)
 {
 	struct amdvi_domain *domain;
 	struct amdvi_softc *softc;
+	int i;
 
 	domain = (struct amdvi_domain *)arg;
 	KASSERT(domain != NULL, ("domain is NULL"));
@@ -1276,6 +1428,26 @@ amdvi_add_device(void *arg, device_t dev __unused, uint16_t devid)
 	softc = amdvi_find_iommu(devid);
 	if (softc == NULL)
 		return (ENXIO);
+
+	/* Map device-scoped ACPI IVMD unity ranges into translated domains. */
+	if (domain->id != 0 && domain->ptp != NULL) {
+		for (i = 0; i < ivmd_count; i++) {
+			if (ivmd_list[i].pci_seg == softc->pci_seg &&
+			    ivmd_list[i].type != ACPI_IVRS_TYPE_MEMORY1 &&
+			    (ivmd_list[i].flags & ACPI_IVMD_UNITY) != 0 &&
+			    devid >= ivmd_list[i].start_id &&
+			    devid <= ivmd_list[i].end_id &&
+			    ivmd_list[i].len > 0) {
+				vm_paddr_t base = trunc_page(ivmd_list[i].addr);
+				vm_paddr_t end = round_page(ivmd_list[i].addr +
+				    ivmd_list[i].len);
+
+				(void)amdvi_update_mapping(domain, base, base,
+				    end - base, true);
+			}
+		}
+	}
+
 	amdvi_set_dte(domain, softc, devid, true);
 	amdvi_inv_device(softc, devid);
 	return (0);
@@ -1304,21 +1476,45 @@ static void
 amdvi_enable(void)
 {
 	struct amdvi_ctrl *ctrl;
+	struct amdvi_domain *host_dom, *dom;
 	struct amdvi_softc *softc;
+	struct ivhd_dev_cfg *cfg;
 	uint64_t val;
-	int i;
+	int i, j;
 
+	host_dom = iommu_host_domain();
 	for (i = 0; i < ivhd_count; i++) {
 		softc = device_get_softc(ivhd_devs[i]);
 		KASSERT(softc, ("softc is NULL\n"));
 		ctrl = softc->ctrl;
 		KASSERT(ctrl, ("ctrl is NULL\n"));
 
-		val = (	AMDVI_CTRL_EN 		|
-			AMDVI_CTRL_CMD 		|
-		    	AMDVI_CTRL_ELOG 	|
-		    	AMDVI_CTRL_ELOGINT 	|
-		    	AMDVI_CTRL_INV_TO_1S);
+		/*
+		 * Ensure non-PCI initiators listed in IVHD (IOAPIC, HPET,
+		 * ACPI HID FCH devices) have valid DTEs in the host domain
+		 * with their BIOS interrupt pass-through flags.
+		 */
+		if (host_dom != NULL) {
+			cfg = softc->dev_cfg;
+			for (j = 0; j < softc->dev_cfg_cnt; j++, cfg++) {
+				if (cfg->is_special &&
+				    cfg->start_id < PCI_NUM_DEV_MAX &&
+				    amdvi_dte[cfg->start_id].dt_valid == 0) {
+					amdvi_set_dte(host_dom, softc,
+					    cfg->start_id, true);
+				}
+			}
+		}
+
+		val = ctrl->control;
+		val &= ~(AMDVI_CTRL_DEVTABSEG_MASK | AMDVI_CTRL_INV_MASK |
+		    AMDVI_CTRL_HTT | AMDVI_CTRL_PPW | AMDVI_CTRL_RPPW |
+		    AMDVI_CTRL_COH | AMDVI_CTRL_ISOC);
+		val |= (AMDVI_CTRL_EN |
+		    AMDVI_CTRL_CMD |
+		    AMDVI_CTRL_ELOG |
+		    AMDVI_CTRL_ELOGINT |
+		    AMDVI_CTRL_INV_TO_1S);
 
 		if (softc->ivhd_flag & IVHD_FLAG_COH)
 			val |= AMDVI_CTRL_COH;
@@ -1331,7 +1527,16 @@ amdvi_enable(void)
 		if (softc->ivhd_flag & IVHD_FLAG_ISOC)
 			val |= AMDVI_CTRL_ISOC;
 
+		atomic_thread_fence_rel();
 		ctrl->control = val;
+
+		if ((softc->ext_feature & AMDVI_EX_FEA_IASUP) != 0) {
+			amdvi_cmd_inv_all(softc);
+		} else {
+			SLIST_FOREACH(dom, &dom_head, next)
+				amdvi_inv_domain(softc, dom->id);
+		}
+		amdvi_wait(softc);
 	}
 }
 
@@ -1348,7 +1553,8 @@ amdvi_disable(void)
 		ctrl = softc->ctrl;
 		KASSERT(ctrl, ("ctrl is NULL\n"));
 
-		ctrl->control = 0;
+		ctrl->control &= ~(AMDVI_CTRL_EN | AMDVI_CTRL_CMD |
+		    AMDVI_CTRL_ELOG | AMDVI_CTRL_ELOGINT);
 	}
 }
 
