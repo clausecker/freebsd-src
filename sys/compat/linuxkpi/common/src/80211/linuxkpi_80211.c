@@ -10301,7 +10301,13 @@ lkpi_80211_resume(struct ieee80211com *ic)
 		struct lkpi_vif *lvif;
 
 		wiphy_lock(hw->wiphy);
-		error = lkpi_80211_mo_start(hw);
+		/*
+		 * Without a vif leave the hw stopped, as it was on suspend.
+		 * lkpi_ic_vap_create() starts it for the first vif, and fails
+		 * if it is already running.
+		 */
+		if (!TAILQ_EMPTY(&lhw->lvif_head))
+			error = lkpi_80211_mo_start(hw);
 		if (error != 0 && error != EEXIST) {
 			ic_printf(ic, "%s: mo_start failed: %d\n",
 			    __func__, error);
