@@ -7961,6 +7961,40 @@ lkpi_get_linuxkpi_ieee80211_regdomain(size_t n)
 	return (regd);
 }
 
+/*
+ * The caller keeps ownership of regd and usually frees it right after the
+ * call, so wiphy->regd has to be a copy.
+ */
+int
+linuxkpi_regulatory_set_wiphy_regd(struct wiphy *wiphy,
+    const struct linuxkpi_ieee80211_regdomain *regd)
+{
+	const struct linuxkpi_ieee80211_regdomain *old;
+	struct linuxkpi_ieee80211_regdomain *copy;
+
+	if (regd == NULL)
+		return (-EINVAL);
+
+	/* XXX-BZ wild guessing here based on brcmfmac. */
+	if ((wiphy->regulatory_flags & REGULATORY_WIPHY_SELF_MANAGED) == 0)
+		return (-EPERM);
+
+	copy = lkpi_get_linuxkpi_ieee80211_regdomain(regd->n_reg_rules);
+	if (copy == NULL)
+		return (-ENOMEM);
+	memcpy(copy, regd, sizeof(*regd) +
+	    regd->n_reg_rules * sizeof(regd->reg_rules[0]));
+
+	old = xchg(&wiphy->regd, copy);
+	if (old != NULL) {
+		synchronize_rcu();
+		kfree(old);
+	}
+
+	/* XXX FIXME, do we have to do anything with reg_notifier? */
+	return (0);
+}
+
 int
 linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy,
     struct linuxkpi_ieee80211_regdomain *regd)
@@ -8803,6 +8837,7 @@ linuxkpi_wiphy_free(struct wiphy *wiphy)
 	lwiphy = WIPHY_TO_LWIPHY(wiphy);
 	LKPI_80211_LWIPHY_WORK_LOCK_DESTROY(lwiphy);
 
+	kfree(wiphy->regd);
 	kfree(lwiphy);
 }
 
