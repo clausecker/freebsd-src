@@ -1606,3 +1606,149 @@ linuxkpi_qmi_handle_release(struct qmi_handle *handle)
 	free(priv, M_LKPIQMI);
 }
 
+int
+linuxkpi_qmi_add_lookup(struct qmi_handle *handle, uint32_t service,
+    uint32_t version, uint32_t instance)
+{
+	struct lkpi_qmi_priv *priv;
+	struct lkpi_qmi_lookup *l;
+	struct lkpi_qrtr_server *srv;
+
+	if (handle == NULL || handle->lkpi_priv == NULL)
+		return (-EINVAL);
+	priv = handle->lkpi_priv;
+
+	l = malloc(sizeof(*l), M_LKPIQMI, M_WAITOK | M_ZERO);
+	l->service = service;
+	l->version = version;
+	l->instance = instance;
+
+	sx_xlock(&qrtr_lock);
+	mtx_lock(&priv->lock);
+	if (priv->closing) {
+		mtx_unlock(&priv->lock);
+		sx_xunlock(&qrtr_lock);
+		free(l, M_LKPIQMI);
+		return (-ESHUTDOWN);
+	}
+	list_add_tail(&l->list, &priv->lookups);
+	mtx_unlock(&priv->lock);
+
+	/* Notify immediately if matching server already registered */
+	list_for_each_entry(srv, &qrtr_servers, list) {
+		if (qrtr_lookup_matches(l, srv->service, srv->version,
+		    srv->instance)) {
+			qrtr_enqueue_srv_event_locked(priv, srv->service,
+			    srv->version, srv->instance, srv->node, srv->port,
+			    true);
+		}
+	}
+	sx_xunlock(&qrtr_lock);
+	return (0);
+}
+
+int
+linuxkpi_qmi_txn_init(struct qmi_handle *handle, struct qmi_txn *txn,
+    const struct qmi_elem_info *ei, void *c_struct)
+{
+	struct lkpi_qmi_priv *priv;
+	struct qmi_txn *existing;
+	uint32_t tries;
+	uint16_t cand;
+	bool busy;
+
+	if (handle == NULL || handle->lkpi_priv == NULL || txn == NULL)
+		return (-EINVAL);
+	priv = handle->lkpi_priv;
+
+	memset(txn, 0, sizeof(*txn));
+	txn->ei = ei;
+	txn->dest = c_struct;
+	txn->result = -ETIMEDOUT;
+	INIT_LIST_HEAD(&txn->list);
+	init_completion(&txn->completion);
+
+	mtx_lock(&priv->lock);
+	if (priv->closing) {
+		mtx_unlock(&priv->lock);
+		return (-ESHUTDOWN);
+	}
+	cand = 0;
+	for (tries = 0; tries < UINT16_MAX; tries++) {
+		cand = priv->next_txn_id++;
+		if (priv->next_txn_id == 0)
+			priv->next_txn_id = 1;
+		busy = false;
+		list_for_each_entry(existing, &priv->txns, list) {
+			if (existing->id == cand) {
+				busy = true;
+				break;
+			}
+		}
+		if (!busy)
+			break;
+		cand = 0;
+	}
+	if (cand == 0) {
+		mtx_unlock(&priv->lock);
+		return (-ENOSPC);
+	}
+	txn->qmi = handle;
+	txn->id = cand;
+	priv->pending_txns++;
+	list_add_tail(&txn->list, &priv->txns);
+	mtx_unlock(&priv->lock);
+
+	return (0);
+}
+
+static int
+qmi_txn_finish(struct lkpi_qmi_priv *priv, struct qmi_txn *txn)
+{
+	int res;
+
+	mtx_lock(&priv->lock);
+	if (!list_empty(&txn->list))
+		list_del_init(&txn->list);
+	res = txn->result;
+	if (txn->qmi != NULL) {
+		txn->qmi = NULL;
+		KASSERT(priv->pending_txns > 0, ("qmi pending_txns underflow"));
+		priv->pending_txns--;
+		if (priv->pending_txns == 0 && priv->closing)
+			wakeup(&priv->pending_txns);
+	}
+	mtx_unlock(&priv->lock);
+	return (res);
+}
+
+void
+linuxkpi_qmi_txn_cancel(struct qmi_txn *txn)
+{
+	struct qmi_handle *handle;
+
+	if (txn == NULL)
+		return;
+	handle = txn->qmi;
+	if (handle == NULL || handle->lkpi_priv == NULL)
+		return;
+	(void)qmi_txn_finish(handle->lkpi_priv, txn);
+}
+
+int
+linuxkpi_qmi_txn_wait(struct qmi_txn *txn, unsigned long timeout)
+{
+	struct qmi_handle *handle;
+	struct lkpi_qmi_priv *priv;
+
+	if (txn == NULL)
+		return (-EINVAL);
+	handle = txn->qmi;
+	if (handle == NULL || handle->lkpi_priv == NULL)
+		return (-EINVAL);
+	priv = handle->lkpi_priv;
+
+	(void)wait_for_completion_timeout(&txn->completion, timeout);
+	return (qmi_txn_finish(priv, txn));
+}
+
