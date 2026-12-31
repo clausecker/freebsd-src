@@ -1559,6 +1559,109 @@ linuxkpi_mhi_power_down(struct mhi_controller *mhi_ctrl, bool graceful)
 }
 
 void
+linuxkpi_mhi_unprepare_after_power_down(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_mhi_priv *priv;
+	struct lkpi_mhi_chan *ch;
+	struct device *dev;
+	uint32_t j;
+	int i, irq_idx;
+
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return;
+	priv = mhi_ctrl->lkpi_priv;
+	dev = mhi_ctrl->cntrl_dev;
+
+	if (priv->powered_up || priv->active)
+		linuxkpi_mhi_power_down(mhi_ctrl, false);
+
+	priv->prepared = false;
+
+	if (priv->irqs_requested) {
+		for (i = 0; i < priv->num_ers; i++) {
+			irq_idx = priv->ers[i].irq_idx;
+			free_irq(mhi_ctrl->irq[irq_idx], &priv->ers[i]);
+		}
+		free_irq(mhi_ctrl->irq[0], priv);
+		priv->irqs_requested = false;
+	}
+
+	if (priv->wq != NULL)
+		flush_workqueue(priv->wq);
+
+	/*
+	 * linuxkpi_mhi_power_down() wakes priv->cmd_comp without holding
+	 * cmd_lock; cycle cmd_lock as a drain barrier so any woken
+	 * mhi_send_cmd() caller has finished before we tear down cmd_ring
+	 * (or unregister destroys cmd_lock / cmd_stat_lock).
+	 */
+	sx_xlock(&priv->cmd_lock);
+	sx_xunlock(&priv->cmd_lock);
+
+	mhi_free_boot_fw_dma(priv);
+	mhi_bhie_vec_free(dev, &priv->rddm_img);
+
+	if (priv->chans != NULL) {
+		for (i = 0; i < priv->num_chans; i++) {
+			ch = &priv->chans[i];
+			if (ch->bufs != NULL) {
+				for (j = 0; j < ch->ring.nelem; j++) {
+					if (ch->bufs[j].vaddr != NULL)
+						dma_free_coherent(dev,
+						    ch->bufs[j].len,
+						    ch->bufs[j].vaddr,
+						    ch->bufs[j].dma_addr);
+				}
+				free(ch->bufs, M_LKPIMHI);
+			}
+			if (ch->ring.base != NULL)
+				dma_free_coherent(dev, ch->ring.len,
+				    ch->ring.base, ch->ring.dma_base);
+			mtx_destroy(&ch->lock);
+		}
+		free(priv->chans, M_LKPIMHI);
+		priv->chans = NULL;
+		priv->num_chans = 0;
+		priv->ipcr_tx = NULL;
+		priv->ipcr_rx = NULL;
+	}
+
+	if (priv->ers != NULL) {
+		for (i = 0; i < priv->num_ers; i++) {
+			if (priv->ers[i].ring.base != NULL)
+				dma_free_coherent(dev, priv->ers[i].ring.len,
+				    priv->ers[i].ring.base,
+				    priv->ers[i].ring.dma_base);
+			mtx_destroy(&priv->ers[i].lock);
+		}
+		free(priv->ers, M_LKPIMHI);
+		priv->ers = NULL;
+		priv->num_ers = 0;
+	}
+
+	if (priv->cmd_ring.base != NULL) {
+		dma_free_coherent(dev, priv->cmd_ring.len,
+		    priv->cmd_ring.base, priv->cmd_ring.dma_base);
+		priv->cmd_ring.base = NULL;
+	}
+	if (priv->cmd_ctxt != NULL) {
+		dma_free_coherent(dev, sizeof(*priv->cmd_ctxt),
+		    priv->cmd_ctxt, priv->cmd_ctxt_dma);
+		priv->cmd_ctxt = NULL;
+	}
+	if (priv->er_ctxt != NULL) {
+		dma_free_coherent(dev, priv->er_ctxt_sz,
+		    priv->er_ctxt, priv->er_ctxt_dma);
+		priv->er_ctxt = NULL;
+	}
+	if (priv->chan_ctxt != NULL) {
+		dma_free_coherent(dev, priv->chan_ctxt_sz,
+		    priv->chan_ctxt, priv->chan_ctxt_dma);
+		priv->chan_ctxt = NULL;
+	}
+}
+
+void
 linuxkpi_mhi_ipcr_register(const struct lkpi_mhi_ipcr_ops *ops)
 {
 	smp_store_release(&lkpi_mhi_ipcr_ops, ops);
