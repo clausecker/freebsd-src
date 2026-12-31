@@ -890,3 +890,225 @@ SYSINIT(lkpi_qrtr_init, SI_SUB_DRIVERS, SI_ORDER_FIRST,
 SYSUNINIT(lkpi_qrtr_uninit, SI_SUB_DRIVERS, SI_ORDER_FIRST,
     lkpi_qrtr_sysuninit, NULL);
 
+/* -------------------------------------------------------------------------- */
+/* QMI TLV Encoder / Decoder                                                  */
+/* -------------------------------------------------------------------------- */
+
+static int qmi_encode_struct(const struct qmi_elem_info *, uint8_t *, size_t,
+    size_t *, const void *, int);
+
+static int
+qmi_encode_value(const struct qmi_elem_info *ei, uint8_t *dst, size_t dst_cap,
+    size_t *pos, const void *field_ptr, size_t count, int dec_level)
+{
+	size_t i, nbytes, slen;
+	int ret;
+
+	switch (ei->data_type) {
+	case QMI_UNSIGNED_1_BYTE:
+		if (count > dst_cap - *pos)
+			return (-ENOSPC);
+		memcpy(dst + *pos, field_ptr, count);
+		*pos += count;
+		break;
+
+	case QMI_UNSIGNED_2_BYTE:
+		KASSERT(__is_aligned(field_ptr, 2),
+		    ("%s: src %p not aligned to 2", __func__, field_ptr));
+		if (count > (dst_cap - *pos) / 2)
+			return (-ENOSPC);
+		for (i = 0; i < count; i++)
+			le16enc(dst + *pos + i * 2,
+			    ((const uint16_t *)field_ptr)[i]);
+		*pos += count * 2;
+		break;
+
+	case QMI_UNSIGNED_4_BYTE:
+	case QMI_SIGNED_4_BYTE_ENUM:
+		KASSERT(__is_aligned(field_ptr, 4),
+		    ("%s: src %p not aligned to 4", __func__, field_ptr));
+		if (count > (dst_cap - *pos) / 4)
+			return (-ENOSPC);
+		for (i = 0; i < count; i++)
+			le32enc(dst + *pos + i * 4,
+			    ((const uint32_t *)field_ptr)[i]);
+		*pos += count * 4;
+		break;
+
+	case QMI_UNSIGNED_8_BYTE:
+		KASSERT(__is_aligned(field_ptr, 8),
+		    ("%s: src %p not aligned to 8", __func__, field_ptr));
+		if (count > (dst_cap - *pos) / 8)
+			return (-ENOSPC);
+		for (i = 0; i < count; i++)
+			le64enc(dst + *pos + i * 8,
+			    ((const uint64_t *)field_ptr)[i]);
+		*pos += count * 8;
+		break;
+
+	case QMI_STRING:
+		if (ei->elem_len == 0 || ei->array_type != NO_ARRAY)
+			return (-EINVAL);
+		slen = strnlen(field_ptr, ei->elem_len);
+		if (slen >= ei->elem_len)
+			return (-EINVAL);
+		if (dec_level > 1) {
+			if (ei->elem_len <= UINT8_MAX + 1) {
+				if (1 > dst_cap - *pos)
+					return (-ENOSPC);
+				dst[(*pos)++] = (uint8_t)slen;
+			} else {
+				if (slen > UINT16_MAX)
+					return (-EINVAL);
+				if (2 > dst_cap - *pos)
+					return (-ENOSPC);
+				le16enc(dst + *pos, (uint16_t)slen);
+				*pos += 2;
+			}
+		}
+		if (slen > dst_cap - *pos)
+			return (-ENOSPC);
+		memcpy(dst + *pos, field_ptr, slen);
+		*pos += slen;
+		break;
+
+	case QMI_STRUCT:
+		if (ei->ei_array == NULL ||
+		    (count > 0 && ei->elem_size == 0) ||
+		    ckd_mul(&nbytes, count, ei->elem_size))
+			return (-EINVAL);
+		for (i = 0; i < count; i++) {
+			ret = qmi_encode_struct(ei->ei_array, dst, dst_cap,
+			    pos, (const uint8_t *)field_ptr +
+			    i * ei->elem_size, dec_level + 1);
+			if (ret != 0)
+				return (ret);
+		}
+		break;
+
+	default:
+		return (-EINVAL);
+	}
+
+	return (0);
+}
+
+/*
+ * Encode a C struct into QMI wire format according to its qmi_elem_info table.
+ *
+ * At dec_level == 1 (top-level message fields), each present field is wrapped
+ * in a 3-byte TLV header ([uint8_t type][uint16_t len_le][value]), optional
+ * presence is gated by a preceding QMI_OPT_FLAG byte, and top-level strings
+ * derive their wire length directly from the enclosing TLV length.
+ *
+ * At dec_level > 1 (fields nested inside a QMI_STRUCT), fields are packed
+ * sequentially without TLV headers, and nested QMI_STRING fields carry an
+ * explicit 1-byte (elem_len <= UINT8_MAX + 1) or 2-byte length prefix.
+ */
+static int
+qmi_encode_struct(const struct qmi_elem_info *ei_array, uint8_t *dst,
+    size_t dst_cap, size_t *pos, const void *c_struct, int dec_level)
+{
+	const struct qmi_elem_info *ei;
+	const uint8_t *base, *field_ptr;
+	size_t tlv_hdr_pos, val_start;
+	uint32_t count, data_len_sz, data_len_val;
+	uint8_t valid;
+	int ret;
+	bool has_data_len;
+
+	if (dec_level > 8)
+		return (-EINVAL);
+
+	base = c_struct;
+	data_len_val = 0;
+	data_len_sz = 0;
+	has_data_len = false;
+
+	for (ei = ei_array; ei != NULL && ei->data_type != QMI_EOTI; ei++) {
+		if (ei->data_type == QMI_OPT_FLAG) {
+			valid = *(const uint8_t *)(base + ei->offset);
+			has_data_len = false;
+			if (!valid) {
+				/* Skip optional DATA_LEN (if any) and field */
+				if ((ei + 1)->data_type == QMI_DATA_LEN)
+					ei++;
+				if ((ei + 1)->data_type != QMI_EOTI)
+					ei++;
+			}
+			continue;
+		}
+
+		if (ei->data_type == QMI_DATA_LEN) {
+			if (ei->elem_size != sizeof(uint8_t) &&
+			    ei->elem_size != sizeof(uint16_t) &&
+			    ei->elem_size != sizeof(uint32_t))
+				return (-EINVAL);
+			KASSERT(__is_aligned(base + ei->offset,
+			    sizeof(uint32_t)),
+			    ("%s: data_len %p not aligned to %zu", __func__,
+			    base + ei->offset, sizeof(uint32_t)));
+			has_data_len = true;
+			data_len_sz = ei->elem_size;
+			data_len_val =
+			    *(const uint32_t *)(const void *)(base + ei->offset);
+			continue;
+		}
+
+		tlv_hdr_pos = 0;
+		field_ptr = base + ei->offset;
+		if (dec_level == 1) {
+			if (3 > dst_cap - *pos)
+				return (-ENOSPC);
+			tlv_hdr_pos = *pos;
+			dst[*pos] = ei->tlv_type;
+			*pos += 3;
+		}
+		val_start = *pos;
+
+		if (ei->array_type == VAR_LEN_ARRAY) {
+			count = has_data_len ? data_len_val : ei->elem_len;
+			if (count > ei->elem_len)
+				return (-EINVAL);
+			if (has_data_len) {
+				if (data_len_sz > dst_cap - *pos)
+					return (-ENOSPC);
+				switch (data_len_sz) {
+				case 1:
+					if (count > UINT8_MAX)
+						return (-EINVAL);
+					dst[*pos] = (uint8_t)count;
+					break;
+				case 2:
+					if (count > UINT16_MAX)
+						return (-EINVAL);
+					le16enc(dst + *pos, (uint16_t)count);
+					break;
+				case 4:
+					le32enc(dst + *pos, count);
+					break;
+				default:
+					return (-EINVAL);
+				}
+				*pos += data_len_sz;
+			}
+		} else {
+			count = ei->elem_len != 0 ? ei->elem_len : 1;
+		}
+		has_data_len = false;
+
+		ret = qmi_encode_value(ei, dst, dst_cap, pos, field_ptr,
+		    count, dec_level);
+		if (ret != 0)
+			return (ret);
+
+		if (dec_level == 1) {
+			if (*pos - val_start > UINT16_MAX)
+				return (-EMSGSIZE);
+			le16enc(dst + tlv_hdr_pos + 1,
+			    (uint16_t)(*pos - val_start));
+		}
+	}
+	return (0);
+}
+
