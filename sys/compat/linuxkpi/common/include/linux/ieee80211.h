@@ -546,8 +546,15 @@ enum ieee80211_sa_query {
 /* 802.11-2020, Table 9-51-Category values */
 enum ieee80211_category {
 	WLAN_CATEGORY_BACK		= 3,
+	WLAN_CATEGORY_RADIO_MEASUREMENT	= 5,	/* net80211::IEEE80211_ACTION_CAT_RADIO_MEASUREMENT */
 	WLAN_CATEGORY_SA_QUERY		= 8,	/* net80211::IEEE80211_ACTION_CAT_SA_QUERY */
 	WLAN_CATEGORY_VHT		= 21,
+};
+
+/* 802.11 Radio Measurement action codes */
+enum ieee80211_radio_measurement_actioncode {
+	WLAN_RM_ACTION_LINK_MEASUREMENT_REQUEST	= 2,
+	WLAN_RM_ACTION_LINK_MEASUREMENT_REPORT	= 3,
 };
 
 /* 80211-2020 9.3.3.2 Format of Management frames */

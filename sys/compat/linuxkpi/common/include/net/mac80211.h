@@ -347,7 +347,9 @@ struct ieee80211_bss_conf {
 	struct mac80211_fils_discovery		fils_discovery;
 	struct ieee80211_chanctx_conf		*chanctx_conf;
 	struct ieee80211_vif			*mbssid_tx_vif;
+	struct ieee80211_bss_conf		*tx_bss_conf;
 	struct ieee80211_parsed_tpe		tpe;
+	uint8_t					pwr_reduction;
 
 	int		ack_enabled, bssid_index, bssid_indicator, cqm_rssi_hyst, cqm_rssi_thold, ema_ap, frame_time_rts_th, ftm_responder;
 	int		htc_trig_based_pkt_ext;
