@@ -193,6 +193,7 @@ static struct workqueue_struct *qrtr_wq;
 static LIST_HEAD(qrtr_endpoints);
 static LIST_HEAD(qrtr_nodes);
 static LIST_HEAD(qrtr_handles);
+static LIST_HEAD(qrtr_servers);
 static uint32_t qrtr_next_nid = 2;
 static uint32_t qrtr_next_port = QRTR_MIN_CLIENT_PORT;
 
@@ -503,5 +504,154 @@ qrtr_notify_server_removed_locked(const struct lkpi_qrtr_server *srv)
 			    srv->version, srv->instance, srv->node, srv->port,
 			    false);
 	}
+}
+
+static void
+qrtr_rx_hello(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_qrtr_endpoint *ep;
+	bool send_reply;
+
+	send_reply = false;
+	sx_xlock(&qrtr_lock);
+	ep = qrtr_find_ep_by_mhi_locked(mhi_ctrl);
+	if (ep != NULL && !ep->hello_sent) {
+		ep->hello_sent = true;
+		send_reply = true;
+	}
+	sx_xunlock(&qrtr_lock);
+
+	if (send_reply)
+		qrtr_send_hello(mhi_ctrl);
+}
+
+static void
+qrtr_rx_bye(struct mhi_controller *mhi_ctrl, uint32_t wire_src_node)
+{
+	struct lkpi_qrtr_node *qnode;
+	struct lkpi_qrtr_server *srv, *tmp;
+	uint32_t node;
+
+	sx_xlock(&qrtr_lock);
+	qnode = qrtr_find_node_by_wire_locked(mhi_ctrl, wire_src_node);
+	if (qnode != NULL) {
+		node = qnode->host_nid;
+		list_for_each_entry_safe(srv, tmp, &qrtr_servers, list) {
+			if (srv->mhi_ctrl == mhi_ctrl && srv->node == node) {
+				list_del(&srv->list);
+				qrtr_notify_server_removed_locked(srv);
+				free(srv, M_LKPIQMI);
+			}
+		}
+	}
+	sx_xunlock(&qrtr_lock);
+}
+
+static void
+qrtr_rx_new_server(struct mhi_controller *mhi_ctrl, const uint8_t *payload,
+    uint32_t size)
+{
+	const struct qrtr_ctrl_pkt *pkt;
+	struct lkpi_qrtr_server *existing, *srv;
+	struct lkpi_qmi_priv *priv;
+	struct lkpi_qmi_lookup *l;
+	uint32_t inst_raw, instance, node, port, svc, version, wire_node;
+	bool matched;
+
+	if (size < sizeof(*pkt))
+		return;
+	pkt = (const struct qrtr_ctrl_pkt *)payload;
+	svc = le32toh(pkt->server.service);
+	inst_raw = le32toh(pkt->server.instance);
+	version = inst_raw & 0xffu;
+	instance = inst_raw >> 8;
+	wire_node = le32toh(pkt->server.node);
+	port = le32toh(pkt->server.port);
+
+	sx_xlock(&qrtr_lock);
+	if (qrtr_resolve_wire_node_locked(mhi_ctrl, wire_node, &node) != 0) {
+		sx_xunlock(&qrtr_lock);
+		return;
+	}
+	if (bootverbose)
+		printf("linuxkpi_qrtr: NEW_SERVER svc=0x%x ver=%u inst=%u "
+		    "node=%u (wire=%u) port=%u\n",
+		    svc, version, instance, node, wire_node, port);
+	list_for_each_entry(existing, &qrtr_servers, list) {
+		if (existing->mhi_ctrl == mhi_ctrl &&
+		    existing->service == svc &&
+		    existing->version == version &&
+		    existing->instance == instance &&
+		    existing->node == node &&
+		    existing->port == port) {
+			sx_xunlock(&qrtr_lock);
+			return;
+		}
+	}
+
+	srv = malloc(sizeof(*srv), M_LKPIQMI, M_WAITOK | M_ZERO);
+	srv->mhi_ctrl = mhi_ctrl;
+	srv->service = svc;
+	srv->version = version;
+	srv->instance = instance;
+	srv->node = node;
+	srv->port = port;
+	list_add_tail(&srv->list, &qrtr_servers);
+
+	list_for_each_entry(priv, &qrtr_handles, list) {
+		matched = false;
+		mtx_lock(&priv->lock);
+		if (!priv->closing && !priv->connected) {
+			list_for_each_entry(l, &priv->lookups, list) {
+				if (qrtr_lookup_matches(l, svc, version,
+				    instance)) {
+					matched = true;
+					break;
+				}
+			}
+		}
+		mtx_unlock(&priv->lock);
+		if (matched)
+			qrtr_enqueue_srv_event_locked(priv, svc, version,
+			    instance, node, port, true);
+	}
+	sx_xunlock(&qrtr_lock);
+}
+
+static void
+qrtr_rx_del_server(struct mhi_controller *mhi_ctrl, const uint8_t *payload,
+    uint32_t size)
+{
+	const struct qrtr_ctrl_pkt *pkt;
+	struct lkpi_qrtr_node *qnode;
+	struct lkpi_qrtr_server *srv, *tmp;
+	uint32_t inst_raw, instance, node, port, svc, version, wire_node;
+
+	if (size < sizeof(*pkt))
+		return;
+	pkt = (const struct qrtr_ctrl_pkt *)payload;
+	svc = le32toh(pkt->server.service);
+	inst_raw = le32toh(pkt->server.instance);
+	version = inst_raw & 0xffu;
+	instance = inst_raw >> 8;
+	wire_node = le32toh(pkt->server.node);
+	port = le32toh(pkt->server.port);
+
+	sx_xlock(&qrtr_lock);
+	qnode = qrtr_find_node_by_wire_locked(mhi_ctrl, wire_node);
+	if (qnode != NULL) {
+		node = qnode->host_nid;
+		list_for_each_entry_safe(srv, tmp, &qrtr_servers, list) {
+			if (srv->mhi_ctrl == mhi_ctrl && srv->node == node &&
+			    srv->port == port && srv->service == svc &&
+			    srv->version == version &&
+			    srv->instance == instance) {
+				list_del(&srv->list);
+				qrtr_notify_server_removed_locked(srv);
+				free(srv, M_LKPIQMI);
+			}
+		}
+	}
+	sx_xunlock(&qrtr_lock);
 }
 
