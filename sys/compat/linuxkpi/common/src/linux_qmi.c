@@ -813,3 +813,80 @@ qrtr_mhi_on_down(struct mhi_controller *mhi_ctrl)
 	sx_xunlock(&qrtr_lock);
 }
 
+static const struct lkpi_mhi_ipcr_ops lkpi_qrtr_ipcr_ops = {
+	.on_ready	= qrtr_mhi_on_ready,
+	.on_down	= qrtr_mhi_on_down,
+	.on_rx		= qrtr_mhi_rx_cb,
+};
+
+static int
+linuxkpi_qrtr_connect(int sd, const void *sa, size_t salen, int flags __unused)
+{
+	const struct sockaddr_qrtr *sq;
+	struct lkpi_qmi_priv *priv;
+
+	if (sd <= 0)
+		return (-EBADF);
+	sq = sa;
+	if (sq == NULL || salen < sizeof(*sq) ||
+	    sq->sq_family != AF_QIPCRTR)
+		return (-EINVAL);
+
+	sx_xlock(&qrtr_lock);
+	list_for_each_entry(priv, &qrtr_handles, list) {
+		if ((int)priv->local_port == sd) {
+			mtx_lock(&priv->lock);
+			priv->peer_node = sq->sq_node;
+			priv->peer_port = sq->sq_port;
+			priv->connected = true;
+			mtx_unlock(&priv->lock);
+			sx_xunlock(&qrtr_lock);
+			return (0);
+		}
+	}
+	sx_xunlock(&qrtr_lock);
+	return (-EBADF);
+}
+
+static void
+lkpi_qrtr_sysinit(void *arg __unused)
+{
+	qrtr_wq = alloc_ordered_workqueue("lkpi_qrtr", 0);
+	linuxkpi_mhi_ipcr_register(&lkpi_qrtr_ipcr_ops);
+	linuxkpi_register_kernel_connect(linuxkpi_qrtr_connect);
+}
+
+static void
+lkpi_qrtr_sysuninit(void *arg __unused)
+{
+	struct lkpi_qrtr_endpoint *ep, *etmp;
+	struct lkpi_qrtr_node *qnode, *qtmp;
+	struct lkpi_qrtr_server *srv, *stmp;
+
+	linuxkpi_register_kernel_connect(NULL);
+	linuxkpi_mhi_ipcr_register(NULL);
+	if (qrtr_wq != NULL) {
+		destroy_workqueue(qrtr_wq);
+		qrtr_wq = NULL;
+	}
+	sx_xlock(&qrtr_lock);
+	list_for_each_entry_safe(srv, stmp, &qrtr_servers, list) {
+		list_del(&srv->list);
+		free(srv, M_LKPIQMI);
+	}
+	list_for_each_entry_safe(qnode, qtmp, &qrtr_nodes, list) {
+		list_del(&qnode->list);
+		free(qnode, M_LKPIQMI);
+	}
+	list_for_each_entry_safe(ep, etmp, &qrtr_endpoints, list) {
+		list_del(&ep->list);
+		free(ep, M_LKPIQMI);
+	}
+	sx_xunlock(&qrtr_lock);
+}
+
+SYSINIT(lkpi_qrtr_init, SI_SUB_DRIVERS, SI_ORDER_FIRST,
+    lkpi_qrtr_sysinit, NULL);
+SYSUNINIT(lkpi_qrtr_uninit, SI_SUB_DRIVERS, SI_ORDER_FIRST,
+    lkpi_qrtr_sysuninit, NULL);
+
