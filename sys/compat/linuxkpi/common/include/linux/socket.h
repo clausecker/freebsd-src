@@ -33,13 +33,16 @@
 
 #define	AF_QIPCRTR			42
 
-static inline int
-kernel_connect(int sd, struct sockaddr *sa, size_t salen, int flags)
-{
+struct sockaddr_unsized;
 
-	/* kern_connectat()? It is used for sockaddr_qrtr by ath1xk/qmi. */
-	pr_debug("%s: TODO\n", __func__);
-	return (-EINVAL);
+typedef int (*lkpi_kernel_connect_fn_t)(int, const void *, size_t, int);
+void linuxkpi_register_kernel_connect(lkpi_kernel_connect_fn_t);
+int linuxkpi_kernel_connect(int, struct sockaddr_unsized *, size_t, int);
+
+static inline int
+kernel_connect(int sd, struct sockaddr_unsized *sa, size_t salen, int flags)
+{
+	return (linuxkpi_kernel_connect(sd, sa, salen, flags));
 }
 
 #ifdef notyet

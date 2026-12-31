@@ -97,6 +97,7 @@
 #include <linux/io-mapping.h>
 #include <linux/poll.h>
 #include <linux/smp.h>
+#include <linux/socket.h>
 #include <linux/wait_bit.h>
 #include <linux/rcupdate.h>
 #include <linux/interval_tree.h>
@@ -3162,6 +3163,26 @@ linuxkpi_x86_match_cpu(const struct x86_cpu_id *match_array)
 	return (NULL);
 }
 #endif
+
+static lkpi_kernel_connect_fn_t lkpi_kernel_connect_fn;
+
+void
+linuxkpi_register_kernel_connect(lkpi_kernel_connect_fn_t fn)
+{
+	smp_store_release(&lkpi_kernel_connect_fn, fn);
+}
+
+int
+linuxkpi_kernel_connect(int sd, struct sockaddr_unsized *sa, size_t salen,
+    int flags)
+{
+	lkpi_kernel_connect_fn_t fn;
+
+	fn = smp_load_acquire(&lkpi_kernel_connect_fn);
+	if (fn == NULL)
+		return (-EAFNOSUPPORT);
+	return (fn(sd, sa, salen, flags));
+}
 
 /*
  * NOTE: Linux frequently uses "unsigned long" for pointer to integer
