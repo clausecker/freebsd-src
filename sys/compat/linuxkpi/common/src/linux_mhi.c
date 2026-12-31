@@ -336,6 +336,8 @@ struct lkpi_mhi_priv {
 	bool				powered_up;
 };
 
+static const struct lkpi_mhi_ipcr_ops *lkpi_mhi_ipcr_ops;
+
 static inline uint32_t
 mhi_read_reg(struct mhi_controller *mhi_ctrl, uint32_t off)
 {
@@ -462,6 +464,118 @@ mhi_wake_put(struct lkpi_mhi_priv *priv)
 	if (priv->wake_cnt > 0)
 		priv->wake_cnt--;
 	mtx_unlock(&priv->wake_lock);
+}
+
+static struct lkpi_mhi_chan *
+mhi_find_chan(struct lkpi_mhi_priv *priv, uint32_t chid)
+{
+	int i;
+
+	for (i = 0; i < priv->num_chans; i++) {
+		if (priv->chans[i].num == chid)
+			return (&priv->chans[i]);
+	}
+	return (NULL);
+}
+
+static bool
+mhi_ring_ptr_to_idx(const struct lkpi_mhi_ring *ring, uint64_t ptr,
+    uint32_t *idxp)
+{
+	uint64_t base, off;
+
+	base = (uint64_t)ring->dma_base;
+	if (ptr < base)
+		return (false);
+	off = ptr - base;
+	if (off >= ring->len || off % sizeof(struct mhi_ring_element) != 0)
+		return (false);
+	*idxp = (uint32_t)(off / sizeof(struct mhi_ring_element));
+	return (true);
+}
+
+static bool
+mhi_ring_idx_in_flight(const struct lkpi_mhi_ring *ring, uint32_t idx)
+{
+	if (ring->rp_idx == ring->wp_idx)
+		return (false);
+	if (ring->rp_idx < ring->wp_idx)
+		return (idx >= ring->rp_idx && idx < ring->wp_idx);
+	return (idx >= ring->rp_idx || idx < ring->wp_idx);
+}
+
+static void
+mhi_queue_rx_buf(struct lkpi_mhi_priv *priv, struct lkpi_mhi_chan *ch)
+{
+	struct mhi_ring_element *tre;
+	struct lkpi_mhi_buf *buf;
+	uint32_t next_idx, slot;
+	uint64_t wp;
+
+	slot = ch->ring.wp_idx;
+	next_idx = (slot + 1) % ch->ring.nelem;
+	if (next_idx == ch->ring.rp_idx)
+		return;
+
+	buf = &ch->bufs[slot];
+	tre = &ch->ring.base[slot];
+	tre->ptr = htole64((uint64_t)buf->dma_addr);
+	tre->dword[0] = htole32((uint32_t)(buf->len & 0xffffu));
+	tre->dword[1] = htole32((MHI_PKT_TYPE_TRANSFER << 16) |
+	    MHI_TRE_DATA_IEOT);
+
+	ch->ring.wp_idx = next_idx;
+	wp = (uint64_t)ch->ring.dma_base + (uint64_t)next_idx * sizeof(*tre);
+	dma_wmb();
+	priv->chan_ctxt[ch->num].wp = htole64(wp);
+	mhi_wake_get(priv);
+	mhi_write_db(priv->mhi_ctrl, ch->ring.db_off, wp);
+	mhi_wake_put(priv);
+}
+
+static void
+mhi_process_tx_event(struct lkpi_mhi_priv *priv, uint64_t ere_ptr,
+    uint8_t chid, uint8_t cc, uint16_t len)
+{
+	const struct lkpi_mhi_ipcr_ops *ops;
+	struct lkpi_mhi_chan *ch;
+	uint32_t tre_idx;
+	bool valid_idx;
+
+	ch = mhi_find_chan(priv, chid);
+	if (ch == NULL || !mhi_ring_ptr_to_idx(&ch->ring, ere_ptr, &tre_idx))
+		return;
+
+	if (ch->dir == DMA_FROM_DEVICE) {
+		mtx_lock(&ch->lock);
+		valid_idx = (tre_idx == ch->ring.rp_idx);
+		mtx_unlock(&ch->lock);
+		if (!valid_idx)
+			return;
+		/*
+		 * Only deliver complete packets (MHI_EV_CC_EOT).  Drop
+		 * MHI_EV_CC_OVERFLOW and error completions, matching Linux's
+		 * mhi_process_data_event() + qcom_mhi_qrtr_dl_callback().
+		 */
+		if (cc == MHI_EV_CC_EOT && len > 0 &&
+		    len <= ch->bufs[tre_idx].len) {
+			dma_rmb();
+			ops = smp_load_acquire(&lkpi_mhi_ipcr_ops);
+			if (ops != NULL && ops->on_rx != NULL)
+				ops->on_rx(priv->mhi_ctrl,
+				    ch->bufs[tre_idx].vaddr, len);
+		}
+		mtx_lock(&ch->lock);
+		ch->ring.rp_idx = (tre_idx + 1) % ch->ring.nelem;
+		if (ch->started)
+			mhi_queue_rx_buf(priv, ch);
+		mtx_unlock(&ch->lock);
+	} else {
+		mtx_lock(&ch->lock);
+		if (mhi_ring_idx_in_flight(&ch->ring, tre_idx))
+			ch->ring.rp_idx = (tre_idx + 1) % ch->ring.nelem;
+		mtx_unlock(&ch->lock);
+	}
 }
 
 struct mhi_controller *
