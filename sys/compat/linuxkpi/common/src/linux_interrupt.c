@@ -49,6 +49,7 @@ struct lkpi_irq_res {
 	uint64_t		pass_gen;
 	int			rid;
 	u_int			refcnt;
+	uint32_t		sync_waiters;
 	bool			shared;
 	bool			setting_up;
 	bool			running;
@@ -284,6 +285,9 @@ lkpi_irq_res_release(struct device *dev, struct lkpi_irq_res *ires)
 	ires->refcnt--;
 	if (ires->refcnt == 0) {
 		list_del(&ires->links);
+		while (ires->sync_waiters > 0)
+			msleep(&ires->sync_waiters, &lkpi_irq_list_lock, 0,
+			    "lkpiirsw", 0);
 		release_bus = true;
 	}
 	mtx_unlock(&lkpi_irq_list_lock);
@@ -404,32 +408,76 @@ lkpi_enable_irq(unsigned int irq)
 	return (found ? 0 : -EINVAL);
 }
 
+static struct lkpi_irq_res *
+lkpi_irq_res_get_sync(unsigned int irq)
+{
+	struct lkpi_irq_res *ires;
+	struct device *dev;
+	int rid;
+
+	dev = lkpi_pci_find_irq_dev(irq);
+	if (dev == NULL)
+		return (NULL);
+	rid = lkpi_irq_rid(dev, irq);
+
+	mtx_lock(&lkpi_irq_list_lock);
+	ires = lkpi_irq_res_find_locked(dev, rid);
+	if (ires != NULL)
+		ires->sync_waiters++;
+	mtx_unlock(&lkpi_irq_list_lock);
+	return (ires);
+}
+
+static void
+lkpi_irq_res_put_sync(struct lkpi_irq_res *ires)
+{
+	mtx_lock(&lkpi_irq_list_lock);
+	KASSERT(ires->sync_waiters > 0,
+	    ("lkpi_irq_res_put_sync: sync_waiters underflow"));
+	ires->sync_waiters--;
+	if (ires->sync_waiters == 0)
+		wakeup(&ires->sync_waiters);
+	mtx_unlock(&lkpi_irq_list_lock);
+}
+
+void
+lkpi_synchronize_irq(unsigned int irq)
+{
+	struct lkpi_irq_res *ires;
+
+	_intr_drain(irq);
+	ires = lkpi_irq_res_get_sync(irq);
+	if (ires == NULL)
+		return;
+
+	mtx_lock(&ires->lock);
+	while (ires->running)
+		msleep(ires, &ires->lock, 0, "lkpisync", 0);
+	mtx_unlock(&ires->lock);
+
+	lkpi_irq_res_put_sync(ires);
+}
+
 void
 lkpi_disable_irq(unsigned int irq)
 {
-	_intr_drain(irq);
+	lkpi_synchronize_irq(irq);
 }
 
 int
 lkpi_bind_irq_to_cpu(unsigned int irq, int cpu_id)
 {
 	struct lkpi_irq_res *ires;
-	struct device *dev;
-	struct resource *res;
-	int rid;
+	int error;
 
-	dev = lkpi_pci_find_irq_dev(irq);
-	if (dev == NULL)
-		return (-ENOENT);
-	rid = lkpi_irq_rid(dev, irq);
-	mtx_lock(&lkpi_irq_list_lock);
-	ires = lkpi_irq_res_find_locked(dev, rid);
-	res = ires != NULL ? ires->res : NULL;
-	mtx_unlock(&lkpi_irq_list_lock);
-	if (res == NULL)
+	ires = lkpi_irq_res_get_sync(irq);
+	if (ires == NULL)
 		return (-ENOENT);
 
-	return (-bus_bind_intr(dev->bsddev, res, cpu_id));
+	error = -bus_bind_intr(ires->dev->bsddev, ires->res, cpu_id);
+	lkpi_irq_res_put_sync(ires);
+
+	return (error);
 }
 
 static struct irq_ent *
