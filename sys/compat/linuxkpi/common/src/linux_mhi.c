@@ -578,6 +578,167 @@ mhi_process_tx_event(struct lkpi_mhi_priv *priv, uint64_t ere_ptr,
 	}
 }
 
+static void
+mhi_ring_er_db(struct lkpi_mhi_priv *priv, struct lkpi_mhi_er *er)
+{
+	uint64_t wp;
+
+	mtx_lock(&er->lock);
+	wp = (uint64_t)er->ring.dma_base +
+	    (uint64_t)er->ring.wp_idx * sizeof(struct mhi_ring_element);
+	priv->er_ctxt[er->idx].wp = htole64(wp);
+	mhi_write_db(priv->mhi_ctrl, er->ring.db_off, wp);
+	mtx_unlock(&er->lock);
+}
+
+/*
+ * Process pending events on an MHI event ring.
+ *
+ * Note on MHI event ring pointer ownership: unlike command and transfer rings
+ * (where the host advances WP and the device advances RP), on event rings the
+ * *device* consumes free descriptors at ectxt->rp and advances ectxt->rp as it
+ * writes events, while the *host* advances ectxt->wp (initialized to
+ * nelem - 1) to recycle processed descriptors back to the device.
+ */
+static void
+mhi_process_er_work(struct work_struct *work)
+{
+	struct lkpi_mhi_er *er;
+	struct lkpi_mhi_priv *priv;
+	struct mhi_event_ctxt *ectxt;
+	struct mhi_ring_element *ere;
+	uint64_t dev_rp, ere_ptr;
+	uint32_t budget, cmd_idx, count, dev_rp_idx, dw0, dw1, total;
+	uint8_t code, type;
+	bool bad_rp;
+
+	er = container_of(work, struct lkpi_mhi_er, work);
+	priv = er->mhi_ctrl->lkpi_priv;
+	if (priv == NULL || !priv->prepared || !priv->active)
+		return;
+
+	ectxt = &priv->er_ctxt[er->idx];
+	dev_rp = le64toh(ectxt->rp);
+	if (!mhi_ring_ptr_to_idx(&er->ring, dev_rp, &dev_rp_idx))
+		return;
+	budget = er->ring.nelem * 4;
+	count = 0;
+	total = 0;
+	bad_rp = false;
+
+	while (er->ring.rp_idx != dev_rp_idx && priv->active &&
+	    total < budget) {
+		ere = &er->ring.base[er->ring.rp_idx];
+		dma_rmb();
+		ere_ptr = le64toh(ere->ptr);
+		dw0 = le32toh(ere->dword[0]);
+		dw1 = le32toh(ere->dword[1]);
+		type = dw1 >> 16;
+		code = dw0 >> 24;
+
+		switch (type) {
+		case MHI_PKT_TYPE_CMD_COMP_EVENT:
+			if (mhi_ring_ptr_to_idx(&priv->cmd_ring, ere_ptr,
+			    &cmd_idx)) {
+				mtx_lock(&priv->cmd_stat_lock);
+				priv->cmd_ring.rp_idx = (cmd_idx + 1) %
+				    priv->cmd_ring.nelem;
+				if (priv->cmd_waiting &&
+				    ere_ptr == (uint64_t)priv->cmd_pending_dma) {
+					priv->cmd_status = code;
+					priv->cmd_waiting = false;
+					complete(&priv->cmd_comp);
+				}
+				mtx_unlock(&priv->cmd_stat_lock);
+			}
+			break;
+
+		case MHI_PKT_TYPE_STATE_CHANGE_EVENT:
+			if (code == MHI_STATE_M1) {
+				/*
+				 * Acknowledge M1 -> M2.  Only drop the wake
+				 * doorbell if no host caller currently holds a
+				 * wake reference; otherwise keep wake asserted
+				 * so the device immediately returns to M0.
+				 */
+				mtx_lock(&priv->wake_lock);
+				mhi_set_state(priv->mhi_ctrl, MHI_STATE_M2);
+				mhi_wake_set_db_locked(priv,
+				    priv->wake_cnt != 0, true);
+				mtx_unlock(&priv->wake_lock);
+			} else if (code == MHI_STATE_M0) {
+				mtx_lock(&priv->wake_lock);
+				mhi_wake_set_db_locked(priv, true, true);
+				mtx_unlock(&priv->wake_lock);
+			} else if (code == MHI_STATE_SYS_ERR &&
+			    !priv->syserr_notified) {
+				priv->syserr_notified = true;
+				printf("linuxkpi_mhi: "
+				    "MHI_STATE_SYS_ERR event\n");
+				if (priv->mhi_ctrl->status_cb != NULL)
+					priv->mhi_ctrl->status_cb(
+					    priv->mhi_ctrl, MHI_CB_SYS_ERROR);
+			}
+			break;
+
+		case MHI_PKT_TYPE_EE_EVENT:
+			if (code == MHI_EE_RDDM &&
+			    priv->last_ee != MHI_EE_RDDM) {
+				priv->last_ee = code;
+				if (priv->mhi_ctrl->status_cb != NULL)
+					priv->mhi_ctrl->status_cb(
+					    priv->mhi_ctrl, MHI_CB_EE_RDDM);
+			}
+			break;
+
+		case MHI_PKT_TYPE_TX_EVENT:
+			mhi_process_tx_event(priv, ere_ptr, dw1 >> 24, code,
+			    dw0);
+			break;
+
+		default:
+			break;
+		}
+
+		er->ring.rp_idx = (er->ring.rp_idx + 1) % er->ring.nelem;
+		mtx_lock(&er->lock);
+		er->ring.wp_idx = (er->ring.wp_idx + 1) % er->ring.nelem;
+		mtx_unlock(&er->lock);
+		count++;
+		total++;
+
+		if (count >= er->ring.nelem / 2) {
+			mhi_ring_er_db(priv, er);
+			count = 0;
+		}
+
+		dev_rp = le64toh(ectxt->rp);
+		if (!mhi_ring_ptr_to_idx(&er->ring, dev_rp, &dev_rp_idx)) {
+			bad_rp = true;
+			break;
+		}
+	}
+
+	if (count > 0)
+		mhi_ring_er_db(priv, er);
+	if (!bad_rp && er->ring.rp_idx != dev_rp_idx && priv->active &&
+	    priv->wq != NULL)
+		queue_work(priv->wq, &er->work);
+}
+
+static irqreturn_t
+mhi_er_irq_handler(int irq __unused, void *data)
+{
+	struct lkpi_mhi_er *er;
+	struct lkpi_mhi_priv *priv;
+
+	er = data;
+	priv = er->mhi_ctrl->lkpi_priv;
+	if (priv != NULL && priv->active && priv->wq != NULL)
+		queue_work(priv->wq, &er->work);
+	return (IRQ_HANDLED);
+}
+
 struct mhi_controller *
 linuxkpi_mhi_alloc_controller(void)
 {
