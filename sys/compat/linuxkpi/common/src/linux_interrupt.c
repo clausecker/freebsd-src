@@ -74,9 +74,17 @@ struct irq_ent {
 	bool			tearing_down;
 };
 
+struct lkpi_irq_aff {
+	struct list_head	links;
+	struct device		*dev;
+	int			rid;
+	cpumask_t		mask;
+};
+
 static struct mtx lkpi_irq_list_lock;
 MTX_SYSINIT(lkpi_irq_list_lock, &lkpi_irq_list_lock, "lkpi_irq_list", MTX_DEF);
 static LIST_HEAD(lkpi_irq_res_list);
+static LIST_HEAD(lkpi_irq_aff_list);
 static struct taskqueue *lkpi_irq_tq;
 
 static void
@@ -121,6 +129,33 @@ lkpi_irq_res_find_locked(struct device *dev, int rid)
 			return (ires);
 	}
 	return (NULL);
+}
+
+static struct lkpi_irq_aff *
+lkpi_irq_aff_find_locked(struct device *dev, int rid)
+{
+	struct lkpi_irq_aff *aff;
+
+	mtx_assert(&lkpi_irq_list_lock, MA_OWNED);
+	list_for_each_entry(aff, &lkpi_irq_aff_list, links) {
+		if (aff->dev == dev && aff->rid == rid)
+			return (aff);
+	}
+	return (NULL);
+}
+
+static void
+lkpi_devm_irq_aff_release(struct device *dev __unused, void *p)
+{
+	struct lkpi_irq_aff *aff;
+
+	if (p == NULL)
+		return;
+	aff = p;
+	mtx_lock(&lkpi_irq_list_lock);
+	if (!list_empty(&aff->links))
+		list_del_init(&aff->links);
+	mtx_unlock(&lkpi_irq_list_lock);
 }
 
 static inline struct irq_ent *
@@ -316,14 +351,16 @@ lkpi_irq_resend_cb(void *context, int pending __unused)
 }
 
 static struct lkpi_irq_res *
-lkpi_irq_res_acquire(struct device *dev, int rid, unsigned int irq __unused,
+lkpi_irq_res_acquire(struct device *dev, int rid, unsigned int irq,
     unsigned long flags, struct irq_ent *irqe, int *errp)
 {
+	cpumask_t aff_mask;
+	struct lkpi_irq_aff *aff;
 	struct lkpi_irq_res *found, *ires, *new_ires;
 	struct resource *res;
 	unsigned int resflags;
 	int error;
-	bool enqueue, shared;
+	bool enqueue, have_aff, shared;
 
 	shared = (flags & IRQF_SHARED) != 0;
 	new_ires = kzalloc(sizeof(*new_ires), GFP_KERNEL);
@@ -396,7 +433,13 @@ lkpi_irq_res_acquire(struct device *dev, int rid, unsigned int irq __unused,
 		goto fail;
 
 	enqueue = false;
+	have_aff = false;
 	mtx_lock(&lkpi_irq_list_lock);
+	aff = lkpi_irq_aff_find_locked(dev, rid);
+	if (aff != NULL) {
+		aff_mask = aff->mask;
+		have_aff = true;
+	}
 	list_add(&irqe->links, &dev->irqents);
 	new_ires->setting_up = false;
 	wakeup(new_ires);
@@ -409,6 +452,8 @@ lkpi_irq_res_acquire(struct device *dev, int rid, unsigned int irq __unused,
 		taskqueue_enqueue(lkpi_irq_tq, &new_ires->resend_task);
 	mtx_unlock(&lkpi_irq_list_lock);
 
+	if (have_aff)
+		(void)intr_setaffinity(irq, CPU_WHICH_IRQ, &aff_mask);
 	return (new_ires);
 
 fail:
@@ -680,6 +725,75 @@ lkpi_bind_irq_to_cpu(unsigned int irq, int cpu_id)
 	lkpi_irq_res_put_sync(ires);
 
 	return (error);
+}
+
+/*
+ * Set or clear an IRQ CPU affinity mask.  Linux drivers (e.g. ath11k in
+ * single-MSI mode) may invoke irq_set_affinity_and_hint() after
+ * pci_alloc_irq_vectors() but before request_irq(), and clear it with NULL
+ * after free_irq().  FreeBSD intr_setaffinity() returns ESRCH until a handler
+ * is registered, so persist the mask per (dev, rid) and apply it once
+ * bus_setup_intr() attaches the interrupt event.
+ */
+int
+lkpi_irq_set_affinity_hint(int vector, const cpumask_t *mask)
+{
+	struct lkpi_irq_aff *aff, *new_aff;
+	struct device *dev;
+	int error, rid;
+	bool added;
+
+	if (vector < 0)
+		return (-EINVAL);
+
+	dev = lkpi_pci_find_irq_dev((unsigned int)vector);
+	if (dev != NULL) {
+		rid = lkpi_irq_rid(dev, (unsigned int)vector);
+		if (mask != NULL) {
+			new_aff = lkpi_devres_alloc(lkpi_devm_irq_aff_release,
+			    sizeof(*new_aff), GFP_KERNEL | __GFP_ZERO);
+			if (new_aff == NULL)
+				return (-ENOMEM);
+			INIT_LIST_HEAD(&new_aff->links);
+			new_aff->dev = dev;
+			new_aff->rid = rid;
+			new_aff->mask = *mask;
+
+			added = false;
+			mtx_lock(&lkpi_irq_list_lock);
+			aff = lkpi_irq_aff_find_locked(dev, rid);
+			if (aff != NULL) {
+				aff->mask = *mask;
+			} else {
+				list_add(&new_aff->links, &lkpi_irq_aff_list);
+				added = true;
+			}
+			mtx_unlock(&lkpi_irq_list_lock);
+
+			if (added)
+				devres_add(dev, new_aff);
+			else
+				lkpi_devres_free(new_aff);
+		} else {
+			mtx_lock(&lkpi_irq_list_lock);
+			aff = lkpi_irq_aff_find_locked(dev, rid);
+			if (aff != NULL)
+				list_del_init(&aff->links);
+			mtx_unlock(&lkpi_irq_list_lock);
+
+			if (aff != NULL) {
+				lkpi_devres_unlink(dev, aff);
+				lkpi_devres_free(aff);
+			}
+		}
+	}
+
+	error = intr_setaffinity(vector, CPU_WHICH_IRQ,
+	    mask != NULL ? mask : cpuset_root);
+	if (error == ESRCH || error == EOPNOTSUPP)
+		error = 0;
+
+	return (-error);
 }
 
 static struct irq_ent *

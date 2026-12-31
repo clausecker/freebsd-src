@@ -53,6 +53,7 @@ int  lkpi_enable_irq(unsigned int);
 void lkpi_disable_irq(unsigned int);
 void lkpi_disable_irq_nosync(unsigned int);
 int  lkpi_bind_irq_to_cpu(unsigned int, int);
+int  lkpi_irq_set_affinity_hint(int, const cpumask_t *);
 void lkpi_free_irq(unsigned int, void *);
 void lkpi_devm_free_irq(struct device *, unsigned int, void *);
 
@@ -131,14 +132,13 @@ devm_free_irq(struct device *xdev, unsigned int irq, void *p)
 static inline int
 irq_set_affinity_hint(int vector, const cpumask_t *mask)
 {
-	int error;
+	return (lkpi_irq_set_affinity_hint(vector, mask));
+}
 
-	if (mask != NULL)
-		error = intr_setaffinity(vector, CPU_WHICH_IRQ, mask);
-	else
-		error = intr_setaffinity(vector, CPU_WHICH_IRQ, cpuset_root);
-
-	return (-error);
+static inline int
+irq_set_affinity_and_hint(int vector, const cpumask_t *mask)
+{
+	return (irq_set_affinity_hint(vector, mask));
 }
 
 struct msi_desc *lkpi_pci_msi_desc_alloc(unsigned int);
