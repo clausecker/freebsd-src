@@ -189,6 +189,7 @@ struct lkpi_qmi_priv {
 
 static struct sx qrtr_lock;
 SX_SYSINIT(lkpi_qrtr_lock, &qrtr_lock, "lkpiqrtr");
+static struct workqueue_struct *qrtr_wq;
 static LIST_HEAD(qrtr_endpoints);
 static LIST_HEAD(qrtr_nodes);
 static LIST_HEAD(qrtr_handles);
@@ -398,6 +399,109 @@ qrtr_send_del_client_locked(uint32_t local_port)
 		(void)qrtr_send_ctrl(ep->mhi_ctrl, QRTR_TYPE_DEL_CLIENT,
 		    QRTR_HOST_NODE, QRTR_PORT_CTRL, QRTR_NODE_BCAST,
 		    QRTR_PORT_CTRL, &pkt);
+	}
+}
+
+static void
+qmi_fail_txns_locked(struct lkpi_qmi_priv *priv, int err)
+{
+	struct qmi_txn *txn, *tmp;
+
+	mtx_assert(&priv->lock, MA_OWNED);
+	list_for_each_entry_safe(txn, tmp, &priv->txns, list) {
+		list_del_init(&txn->list);
+		txn->result = err;
+		complete(&txn->completion);
+	}
+}
+
+static bool
+qrtr_lookup_matches(const struct lkpi_qmi_lookup *l, uint32_t service,
+    uint32_t version, uint32_t instance)
+{
+	uint32_t filter, srv_inst;
+
+	if (l->service != service)
+		return (false);
+	filter = (l->version & 0xffu) | (l->instance << 8);
+	srv_inst = (version & 0xffu) | (instance << 8);
+	if (filter != 0 && filter != srv_inst)
+		return (false);
+	return (true);
+}
+
+static void
+qrtr_enqueue_srv_event_locked(struct lkpi_qmi_priv *priv, uint32_t service,
+    uint32_t version, uint32_t instance, uint32_t node, uint32_t port,
+    bool added)
+{
+	struct lkpi_qmi_srv_event *ev;
+
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	ev = malloc(sizeof(*ev), M_LKPIQMI, M_WAITOK | M_ZERO);
+	ev->svc.service = service;
+	ev->svc.version = version;
+	ev->svc.instance = instance;
+	ev->svc.node = node;
+	ev->svc.port = port;
+	ev->added = added;
+
+	mtx_lock(&priv->lock);
+	if (priv->closing) {
+		mtx_unlock(&priv->lock);
+		free(ev, M_LKPIQMI);
+		return;
+	}
+	list_add_tail(&ev->list, &priv->srv_events);
+	mtx_unlock(&priv->lock);
+	if (qrtr_wq != NULL)
+		queue_work(qrtr_wq, &priv->work);
+}
+
+static void
+qrtr_notify_server_removed_locked(const struct lkpi_qrtr_server *srv)
+{
+	struct lkpi_qmi_rx_item *item, *itmp;
+	struct lkpi_qmi_priv *priv;
+	struct lkpi_qmi_lookup *l;
+	bool notify;
+
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	list_for_each_entry(priv, &qrtr_handles, list) {
+		notify = false;
+		mtx_lock(&priv->lock);
+		if (!priv->closing) {
+			if (priv->connected &&
+			    priv->peer_node == srv->node &&
+			    priv->peer_port == srv->port) {
+				qmi_fail_txns_locked(priv, -ENETRESET);
+				list_for_each_entry_safe(item, itmp,
+				    &priv->rx_queue, list) {
+					if (item->sq.sq_node == srv->node &&
+					    item->sq.sq_port == srv->port) {
+						list_del(&item->list);
+						free(item->data, M_LKPIQMI);
+						free(item, M_LKPIQMI);
+					}
+				}
+				priv->connected = false;
+				notify = true;
+			} else if (!priv->connected) {
+				list_for_each_entry(l, &priv->lookups, list) {
+					if (qrtr_lookup_matches(l,
+					    srv->service, srv->version,
+					    srv->instance)) {
+						notify = true;
+						break;
+					}
+				}
+			}
+		}
+		mtx_unlock(&priv->lock);
+		if (notify)
+			qrtr_enqueue_srv_event_locked(priv, srv->service,
+			    srv->version, srv->instance, srv->node, srv->port,
+			    false);
 	}
 }
 
