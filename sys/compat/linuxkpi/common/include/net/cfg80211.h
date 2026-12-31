@@ -154,6 +154,7 @@ struct linuxkpi_ieee80211_channel {
 	int					max_reg_power;
 	uint32_t				orig_flags;
 	int					orig_mpwr;
+	int8_t					psd;
 };
 
 #define	NL80211_EHT_NSS_MAX			16
@@ -729,6 +730,7 @@ struct ieee80211_reg_rule {
 		int	max_antenna_gain;
 		int	max_eirp;
 	} power_rule;
+	int8_t		psd;
 };
 
 struct linuxkpi_ieee80211_regdomain {

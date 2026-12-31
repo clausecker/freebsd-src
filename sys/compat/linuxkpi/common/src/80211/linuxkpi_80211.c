@@ -2492,6 +2492,10 @@ lkpi_init_chandef(struct ieee80211com *ic __unused,
 
 	cfg80211_chandef_create(chandef, chan,
 	    (can_ht) ? NL80211_CHAN_HT20 : NL80211_CHAN_NO_HT);
+	if (chan->max_reg_power == 0) {
+		chan->max_reg_power = (c->ic_maxregpower > 0) ?
+		    c->ic_maxregpower : chan->max_power;
+	}
 	chandef->center_freq1 = ieee80211_get_channel_center_freq1(c);
 	chandef->center_freq2 = ieee80211_get_channel_center_freq2(c);
 
@@ -7956,9 +7960,157 @@ lkpi_get_linuxkpi_ieee80211_regdomain(size_t n)
 {
 	struct linuxkpi_ieee80211_regdomain *regd;
 
-	regd = kzalloc(sizeof(*regd) + n * sizeof(struct ieee80211_reg_rule),
-	    GFP_KERNEL);
+	if (n > NL80211_MAX_SUPP_REG_RULES)
+		return (NULL);
+	regd = kzalloc(struct_size(regd, reg_rules, n), GFP_KERNEL);
 	return (regd);
+}
+
+static const struct ieee80211_reg_rule *
+lkpi_regd_find_rule(const struct linuxkpi_ieee80211_regdomain *regd,
+    uint32_t center_freq_mhz)
+{
+	const struct ieee80211_reg_rule *rule;
+	int freq_khz, half_bw_khz, r;
+
+	if (center_freq_mhz < 10 || center_freq_mhz > INT_MAX / 1000 - 10)
+		return (NULL);
+	freq_khz = MHZ_TO_KHZ((int)center_freq_mhz);
+	half_bw_khz = MHZ_TO_KHZ(10);
+	for (r = 0; r < regd->n_reg_rules; r++) {
+		rule = &regd->reg_rules[r];
+		if (rule->freq_range.start_freq_khz >= 0 &&
+		    (rule->freq_range.max_bandwidth_khz == 0 ||
+		    rule->freq_range.max_bandwidth_khz >= MHZ_TO_KHZ(20)) &&
+		    freq_khz - half_bw_khz >= rule->freq_range.start_freq_khz &&
+		    freq_khz + half_bw_khz <= rule->freq_range.end_freq_khz)
+			return (rule);
+	}
+	return (NULL);
+}
+
+static void
+lkpi_wiphy_save_orig_chans_locked(struct wiphy *wiphy)
+{
+	struct lkpi_wiphy *lwiphy;
+	struct ieee80211_supported_band *sband;
+	enum nl80211_band band;
+	int i;
+
+	lwiphy = WIPHY_TO_LWIPHY(wiphy);
+	if (lwiphy->orig_saved)
+		return;
+	for (band = 0; band < NUM_NL80211_BANDS; band++) {
+		sband = wiphy->bands[band];
+		if (sband == NULL)
+			continue;
+		for (i = 0; i < sband->n_channels; i++) {
+			sband->channels[i].orig_flags =
+			    sband->channels[i].flags;
+			sband->channels[i].orig_mpwr =
+			    sband->channels[i].max_power;
+		}
+	}
+	lwiphy->orig_saved = true;
+}
+
+static void
+lkpi_regd_apply_chan(struct linuxkpi_ieee80211_channel *ch,
+    const struct ieee80211_reg_rule *rule, struct ieee80211com *ic)
+{
+	struct ieee80211_channel *nc;
+	uint32_t flags;
+	int bw_khz, c, dbm, half;
+
+	if (rule == NULL) {
+		ch->flags = ch->orig_flags | IEEE80211_CHAN_DISABLED;
+		ch->psd = 0;
+		ch->dfs_cac_ms = 0;
+		if (ic != NULL) {
+			for (c = 0; c < ic->ic_nchans; c++) {
+				nc = &ic->ic_channels[c];
+				if (nc->ic_freq == ch->center_freq)
+					clrbit(ic->ic_chan_active, nc->ic_ieee);
+			}
+		}
+		return;
+	}
+
+	flags = ch->orig_flags;
+	if ((rule->flags & NL80211_RRF_NO_IR) != 0)
+		flags |= IEEE80211_CHAN_NO_IR;
+	if ((rule->flags & NL80211_RRF_DFS) != 0)
+		flags |= IEEE80211_CHAN_RADAR;
+	if ((rule->flags & NL80211_RRF_NO_OUTDOOR) != 0)
+		flags |= IEEE80211_CHAN_INDOOR_ONLY;
+	if ((rule->flags & NL80211_RRF_NO_OFDM) != 0)
+		flags |= IEEE80211_CHAN_NO_OFDM;
+	if ((rule->flags & NL80211_RRF_NO_HT40MINUS) != 0)
+		flags |= IEEE80211_CHAN_NO_HT40MINUS;
+	if ((rule->flags & NL80211_RRF_NO_HT40PLUS) != 0)
+		flags |= IEEE80211_CHAN_NO_HT40PLUS;
+	if ((rule->flags & NL80211_RRF_NO_80MHZ) != 0)
+		flags |= IEEE80211_CHAN_NO_80MHZ;
+	if ((rule->flags & NL80211_RRF_NO_160MHZ) != 0)
+		flags |= IEEE80211_CHAN_NO_160MHZ;
+	if ((rule->flags & NL80211_RRF_NO_EHT) != 0)
+		flags |= IEEE80211_CHAN_NO_EHT;
+	if ((rule->flags & NL80211_RRF_PSD) != 0) {
+		flags |= IEEE80211_CHAN_PSD;
+		ch->psd = rule->psd;
+	} else {
+		ch->psd = 0;
+	}
+	ch->dfs_cac_ms = (rule->dfs_cac_ms > 0) ?
+	    (unsigned int)rule->dfs_cac_ms : 0;
+
+	bw_khz = rule->freq_range.max_bandwidth_khz;
+	if (bw_khz > 0) {
+		if (bw_khz < MHZ_TO_KHZ(40))
+			flags |= IEEE80211_CHAN_NO_HT40;
+		if (bw_khz < MHZ_TO_KHZ(80))
+			flags |= IEEE80211_CHAN_NO_80MHZ;
+		if (bw_khz < MHZ_TO_KHZ(160))
+			flags |= IEEE80211_CHAN_NO_160MHZ;
+	}
+	ch->flags = flags;
+
+	dbm = MBM_TO_DBM(rule->power_rule.max_eirp);
+	if (dbm > 0) {
+		ch->max_reg_power = dbm;
+		if (ch->orig_mpwr > 0)
+			ch->max_power = min(ch->orig_mpwr, dbm);
+		else
+			ch->max_power = dbm;
+	}
+	if (rule->power_rule.max_antenna_gain > 0)
+		ch->max_antenna_gain =
+		    MBI_TO_DBI(rule->power_rule.max_antenna_gain);
+
+	if (ic == NULL)
+		return;
+
+	half = clamp_t(int, ch->max_power, 0, 63) * 2;
+	for (c = 0; c < ic->ic_nchans; c++) {
+		nc = &ic->ic_channels[c];
+		if (nc->ic_freq != ch->center_freq)
+			continue;
+		setbit(ic->ic_chan_active, nc->ic_ieee);
+		if (dbm > 0) {
+			nc->ic_maxregpower = min(dbm, 127);
+			nc->ic_maxpower = half;
+		}
+		if ((flags & IEEE80211_CHAN_NO_IR) != 0)
+			nc->ic_flags |=
+			    IEEE80211_CHAN_NOADHOC | IEEE80211_CHAN_PASSIVE;
+		else if ((ch->orig_flags & IEEE80211_CHAN_NO_IR) == 0)
+			nc->ic_flags &=
+			    ~(IEEE80211_CHAN_NOADHOC | IEEE80211_CHAN_PASSIVE);
+		if ((flags & IEEE80211_CHAN_RADAR) != 0)
+			nc->ic_flags |= IEEE80211_CHAN_DFS;
+		else if ((ch->orig_flags & IEEE80211_CHAN_RADAR) == 0)
+			nc->ic_flags &= ~IEEE80211_CHAN_DFS;
+	}
 }
 
 /*
@@ -8811,6 +8963,7 @@ linuxkpi_wiphy_new(const struct cfg80211_ops *ops, size_t priv_len)
 	lwiphy->ops = ops;
 
 	LKPI_80211_LWIPHY_WORK_LOCK_INIT(lwiphy);
+	LKPI_80211_LWIPHY_REGD_LOCK_INIT(lwiphy);
 	INIT_LIST_HEAD(&lwiphy->wwk_list);
 	INIT_WORK(&lwiphy->wwk, lkpi_wiphy_work);
 
@@ -8835,6 +8988,7 @@ linuxkpi_wiphy_free(struct wiphy *wiphy)
 	mutex_destroy(&wiphy->mtx);
 
 	lwiphy = WIPHY_TO_LWIPHY(wiphy);
+	LKPI_80211_LWIPHY_REGD_LOCK_DESTROY(lwiphy);
 	LKPI_80211_LWIPHY_WORK_LOCK_DESTROY(lwiphy);
 
 	kfree(wiphy->regd);
@@ -8844,7 +8998,13 @@ linuxkpi_wiphy_free(struct wiphy *wiphy)
 static void
 lkpi_wiphy_band_annotate(struct wiphy *wiphy)
 {
+	struct lkpi_wiphy *lwiphy;
 	int band;
+
+	lwiphy = WIPHY_TO_LWIPHY(wiphy);
+	LKPI_80211_LWIPHY_REGD_LOCK(lwiphy);
+	lkpi_wiphy_save_orig_chans_locked(wiphy);
+	LKPI_80211_LWIPHY_REGD_UNLOCK(lwiphy);
 
 	for (band = 0; band < NUM_NL80211_BANDS; band++) {
 		struct ieee80211_supported_band *supband;

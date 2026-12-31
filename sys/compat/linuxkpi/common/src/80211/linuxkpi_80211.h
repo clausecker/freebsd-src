@@ -369,6 +369,8 @@ struct lkpi_wiphy {
 	struct work_struct		wwk;
 	struct list_head		wwk_list;
 	struct mtx			wwk_mtx;
+	struct mtx			regd_mtx;
+	bool				orig_saved;
 
 	/* Must be last! */
 	struct wiphy			wiphy __aligned(CACHE_LINE_SIZE);
@@ -388,6 +390,15 @@ struct lkpi_wiphy {
     mtx_assert(&(_lwiphy)->wwk_mtx, MA_OWNED)
 #define	LKPI_80211_LWIPHY_WORK_UNLOCK_ASSERT(_lwiphy)	\
     mtx_assert(&(_lwiphy)->wwk_mtx, MA_NOTOWNED)
+
+#define	LKPI_80211_LWIPHY_REGD_LOCK_INIT(_lwiphy)	\
+    mtx_init(&(_lwiphy)->regd_mtx, "lwiphy-regd", NULL, MTX_DEF);
+#define	LKPI_80211_LWIPHY_REGD_LOCK_DESTROY(_lwiphy)	\
+    mtx_destroy(&(_lwiphy)->regd_mtx)
+#define	LKPI_80211_LWIPHY_REGD_LOCK(_lwiphy)		\
+    mtx_lock(&(_lwiphy)->regd_mtx)
+#define	LKPI_80211_LWIPHY_REGD_UNLOCK(_lwiphy)		\
+    mtx_unlock(&(_lwiphy)->regd_mtx)
 
 #define	LKPI_80211_LHW_SCAN_LOCK_INIT(_lhw)		\
     mtx_init(&(_lhw)->scan_mtx, "lhw-scan", NULL, MTX_DEF | MTX_RECURSE);
