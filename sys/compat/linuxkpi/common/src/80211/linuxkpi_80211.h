@@ -195,7 +195,13 @@ struct lkpi_sta {
 	struct mbufq		txq;
 	struct mtx		txq_mtx;
 
-	struct ieee80211_key_conf *kc[IEEE80211_WEP_NKID];
+	/*
+	 * Slots 0..IEEE80211_WEP_NKID-1 hold group/shared keys indexed by
+	 * wk_keyix; slot IEEE80211_WEP_NKID holds ni->ni_ucastkey so pairwise
+	 * keyix 0 never collides with GTK/WEP keyix 0.
+	 */
+#define	LKPI_STA_KEY_SLOTS	(IEEE80211_WEP_NKID + 1)
+	struct ieee80211_key_conf *kc[LKPI_STA_KEY_SLOTS];
 	enum ieee80211_sta_state state;
 	bool			txq_ready;			/* Can we run the taskq? */
 	bool			added_to_drv;			/* Driver knows; i.e. we called ...(). */

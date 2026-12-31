@@ -115,13 +115,22 @@ SYSCTL_BOOL(_compat_linuxkpi_80211, OID_AUTO, order_scanlist, CTLFLAG_RW,
     &lkpi_order_scanlist, 0, "Enable LinuxKPI 802.11 scan list shuffeling");
 
 #if defined(LKPI_80211_HW_CRYPTO)
-static bool lkpi_hwcrypto = false;
-SYSCTL_BOOL(_compat_linuxkpi_80211, OID_AUTO, hw_crypto, CTLFLAG_RDTUN,
-    &lkpi_hwcrypto, 0, "Enable LinuxKPI 802.11 hardware crypto offload");
+static int lkpi_hwcrypto = -1;
+SYSCTL_INT(_compat_linuxkpi_80211, OID_AUTO, hw_crypto, CTLFLAG_RDTUN,
+    &lkpi_hwcrypto, 0,
+    "Enable LinuxKPI 802.11 hardware crypto offload (-1=auto, 0=off, 1=on)");
 
 static bool lkpi_hwcrypto_tkip = false;
 SYSCTL_BOOL(_compat_linuxkpi_80211, OID_AUTO, tkip, CTLFLAG_RDTUN,
     &lkpi_hwcrypto_tkip, 0, "Enable LinuxKPI 802.11 TKIP crypto offload");
+
+static inline bool
+lkpi_use_hwcrypto(struct ieee80211_hw *hw)
+{
+	if (lkpi_hwcrypto >= 0)
+		return (lkpi_hwcrypto > 0);
+	return (ieee80211_hw_check(hw, SW_CRYPTO_CONTROL));
+}
 #endif
 
 /* Keep public for as long as header files are using it too. */
@@ -1568,12 +1577,75 @@ linuxkpi_ieee80211_get_channel(struct wiphy *wiphy, uint32_t freq)
 
 #ifdef LKPI_80211_HW_CRYPTO
 static int
+lkpi_lsta_key_slot(const struct ieee80211_node *ni,
+    const struct ieee80211_key *k)
+{
+	if (k == NULL)
+		return (-1);
+	if (ni != NULL && k == &ni->ni_ucastkey)
+		return (IEEE80211_WEP_NKID);
+	if (ni == NULL || ni->ni_vap == NULL ||
+	    !ieee80211_is_key_global(ni->ni_vap, k) ||
+	    k->wk_keyix >= IEEE80211_WEP_NKID)
+		return (-1);
+	return (k->wk_keyix);
+}
+
+static int
+lkpi_key_enable_sw_crypto(const struct ieee80211_key *k)
+{
+	struct ieee80211_key *wk;
+	uint32_t need_flags;
+
+	wk = __DECONST(struct ieee80211_key *, k);
+	need_flags = IEEE80211_KEY_SWCRYPT;
+	if (wk->wk_cipher->ic_cipher == IEEE80211_CIPHER_TKIP)
+		need_flags |= IEEE80211_KEY_SWMIC;
+	if ((wk->wk_flags & need_flags) == need_flags)
+		return (1);
+	wk->wk_flags |= need_flags;
+	return (wk->wk_cipher->ic_setkey(wk));
+}
+
+static void
+lkpi_lsta_disable_hw_key(struct ieee80211com *ic, struct ieee80211_hw *hw,
+    struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+    struct lkpi_sta *lsta, int slot)
+{
+	struct ieee80211_key_conf *kc;
+	int error;
+
+	if (slot < 0 || lsta->kc[slot] == NULL)
+		return;
+
+	IMPROVE("Should be deferred");
+	kc = lsta->kc[slot];
+#ifdef LINUXKPI_DEBUG_80211
+	if ((linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO) != 0)
+		ic_printf(ic, "%d %lu %s: running set_key cmd %d(%s) "
+		    "for sta %6D: keyidx %u hw_key_idx %u flags %b\n",
+		    curthread->td_tid, jiffies, __func__,
+		    DISABLE_KEY, "DISABLE", sta->addr, ":",
+		    kc->keyidx, kc->hw_key_idx,
+		    kc->flags, IEEE80211_KEY_FLAG_BITS);
+#endif
+	error = lkpi_80211_mo_set_key(hw, DISABLE_KEY, vif, sta, kc);
+	if (error != 0)
+		ic_printf(ic, "%d %lu %s: set_key cmd %d(%s) for "
+		    "sta %6D failed: %d, leaking key\n",
+		    curthread->td_tid, jiffies, __func__,
+		    DISABLE_KEY, "DISABLE", sta->addr, ":", error);
+	lsta->kc[slot] = NULL;
+	free(kc, M_LKPI80211);
+}
+
+static int
 lkpi_sta_del_keys(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct lkpi_sta *lsta)
 {
 	int error;
 
-	if (!lkpi_hwcrypto)
+	if (!lkpi_use_hwcrypto(hw))
 		return (0);
 
 	lockdep_assert_wiphy(hw->wiphy);
@@ -1651,7 +1723,7 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	struct ieee80211_sta *sta;
 	struct ieee80211_node *ni;
 	struct ieee80211_key_conf *kc;
-	int error;
+	int error, slot;
 
 	ic = vap->iv_ic;
 	lhw = ic->ic_softc;
@@ -1706,8 +1778,9 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		return (0);
 	}
 	sta = LSTA_TO_STA(lsta);
+	slot = lkpi_lsta_key_slot(ni, k);
 
-	if (lsta->kc[k->wk_keyix] == NULL) {
+	if (slot < 0 || lsta->kc[slot] == NULL) {
 #ifdef LINUXKPI_DEBUG_80211
 		if (linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO)
 			ic_printf(ic, "%d %lu %s: sta %6D and no key information, "
@@ -1718,7 +1791,7 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		ieee80211_free_node(ni);
 		return (1);
 	}
-	kc = lsta->kc[k->wk_keyix];
+	kc = lsta->kc[slot];
 
 #ifdef LINUXKPI_DEBUG_80211
 	if (linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO)
@@ -1746,7 +1819,7 @@ lkpi_iv_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		    DISABLE_KEY, "DISABLE", sta->addr, ":",
 		    kc->keyidx, kc->hw_key_idx, kc->flags, IEEE80211_KEY_FLAG_BITS);
 #endif
-	lsta->kc[k->wk_keyix] = NULL;
+	lsta->kc[slot] = NULL;
 	free(kc, M_LKPI80211);
 	error = 1;
 out:
@@ -1770,7 +1843,7 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	uint32_t lcipher;
 	uint16_t exp_flags;
 	uint8_t keylen;
-	int error;
+	int error, slot;
 
 	ic = vap->iv_ic;
 	lhw = ic->ic_softc;
@@ -1802,12 +1875,36 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		return (0);
 	}
 	sta = LSTA_TO_STA(lsta);
+	lvif = VAP_TO_LVIF(vap);
+	vif = LVIF_TO_VIF(lvif);
+	slot = lkpi_lsta_key_slot(ni, k);
+
+	/*
+	 * When ic->ic_cryptocaps != 0 and the cipher is not supported in
+	 * hardware, or when the key index lies outside the WEP/GTK/PTK
+	 * hardware key slots (e.g. 802.11w IGTK keyix 4..5), leave the key
+	 * to net80211 software crypto.
+	 */
+	if (slot < 0 ||
+	    (ic->ic_cryptocaps != 0 &&
+	    (ic->ic_cryptocaps & (1U << k->wk_cipher->ic_cipher)) == 0)) {
+		lkpi_lsta_disable_hw_key(ic, hw, vif, sta, lsta, slot);
+		error = lkpi_key_enable_sw_crypto(k);
+		ieee80211_free_node(ni);
+		return (error);
+	}
 
 	keylen = ieee80211_crypto_get_key_len(k);
 	lcipher = lkpi_net80211_to_l80211_cipher_suite(
 	    k->wk_cipher->ic_cipher, ieee80211_crypto_get_key_len(k));
 	switch (lcipher) {
 	case WLAN_CIPHER_SUITE_TKIP:
+		if (!lkpi_hwcrypto_tkip) {
+			lkpi_lsta_disable_hw_key(ic, hw, vif, sta, lsta, slot);
+			error = lkpi_key_enable_sw_crypto(k);
+			ieee80211_free_node(ni);
+			return (error);
+		}
 		keylen += ieee80211_crypto_get_key_txmic_len(k);
 		keylen += ieee80211_crypto_get_key_rxmic_len(k);
 		break;
@@ -1815,39 +1912,14 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	case WLAN_CIPHER_SUITE_GCMP:
 		break;
 	default:
-		ic_printf(ic, "%s: CIPHER SUITE %#x (%s) not supported\n",
-		    __func__, lcipher, lkpi_cipher_suite_to_name(lcipher));
-		IMPROVE();
+		lkpi_lsta_disable_hw_key(ic, hw, vif, sta, lsta, slot);
+		error = lkpi_key_enable_sw_crypto(k);
 		ieee80211_free_node(ni);
-		return (0);
+		return (error);
 	}
 
-	lvif = VAP_TO_LVIF(vap);
-	vif = LVIF_TO_VIF(lvif);
-
-	if (lsta->kc[k->wk_keyix] != NULL) {
-		/* A rekey of this index: the driver still holds the old key. */
-		IMPROVE("Should be deferred");
-		kc = lsta->kc[k->wk_keyix];
-#ifdef LINUXKPI_DEBUG_80211
-		if ((linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO) != 0)
-			ic_printf(ic, "%d %lu %s: running set_key cmd %d(%s) "
-			    "for sta %6D: keyidx %u hw_key_idx %u flags %b\n",
-			    curthread->td_tid, jiffies, __func__,
-			    DISABLE_KEY, "DISABLE", sta->addr, ":",
-			    kc->keyidx, kc->hw_key_idx,
-			    kc->flags, IEEE80211_KEY_FLAG_BITS);
-#endif
-		error = lkpi_80211_mo_set_key(hw, DISABLE_KEY, vif, sta, kc);
-		if (error != 0)
-			ic_printf(ic, "%d %lu %s: set_key cmd %d(%s) for "
-			    "sta %6D failed: %d, leaking key\n",
-			    curthread->td_tid, jiffies, __func__,
-			    DISABLE_KEY, "DISABLE", sta->addr, ":", error);
-		lsta->kc[k->wk_keyix] = NULL;
-		free(kc, M_LKPI80211);
-		kc = NULL;	/* safeguard */
-	}
+	/* If this slot already holds a HW key (rekey), disable it first. */
+	lkpi_lsta_disable_hw_key(ic, hw, vif, sta, lsta, slot);
 
 	kc = malloc(sizeof(*kc) + keylen, M_LKPI80211, M_WAITOK | M_ZERO);
 	kc->_k = k;		/* Save the pointer to net80211. */
@@ -1886,7 +1958,7 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 		IMPROVE();
 		break;
 	};
-	lsta->kc[k->wk_keyix] = kc;
+	lsta->kc[slot] = kc;
 
 #ifdef LINUXKPI_DEBUG_80211
 	if (linuxkpi_debug_80211 & D80211_TRACE_HW_CRYPTO)
@@ -1898,11 +1970,19 @@ lkpi_iv_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 #endif
 
 	error = lkpi_80211_mo_set_key(hw, SET_KEY, vif, sta, kc);
+	if (error == 1) {
+		/* Driver requested software crypto fallback for this key. */
+		lsta->kc[slot] = NULL;
+		free(kc, M_LKPI80211);
+		error = lkpi_key_enable_sw_crypto(k);
+		ieee80211_free_node(ni);
+		return (error);
+	}
 	if (error != 0) {
 		ic_printf(ic, "%d %lu %s: set_key cmd %d(%s) for sta %6D failed: %d\n",
 		    curthread->td_tid, jiffies, __func__,
 		    SET_KEY, "SET", sta->addr, ":", error);
-		lsta->kc[k->wk_keyix] = NULL;
+		lsta->kc[slot] = NULL;
 		free(kc, M_LKPI80211);
 		ieee80211_free_node(ni);
 		return (0);
@@ -3490,7 +3570,7 @@ lkpi_sta_run_to_assoc(struct ieee80211vap *vap, enum ieee80211_state nstate, int
 	lkpi_lsta_dump(lsta, ni, __func__, __LINE__);
 
 #ifdef LKPI_80211_HW_CRYPTO
-	if (lkpi_hwcrypto) {
+	if (lkpi_use_hwcrypto(hw)) {
 		error = lkpi_sta_del_keys(hw, vif, lsta);
 		if (error != 0) {
 			ic_printf(vap->iv_ic, "%s:%d: lkpi_sta_del_keys "
@@ -3696,7 +3776,7 @@ lkpi_sta_auth_to_scan(struct ieee80211vap *vap, enum ieee80211_state nstate, int
 	lkpi_80211_mo_sync_rx_queues(hw);
 
 #ifdef LKPI_80211_HW_CRYPTO
-	if (lkpi_hwcrypto) {
+	if (lkpi_use_hwcrypto(hw)) {
 		error = lkpi_sta_del_keys(hw, vif, lsta);
 		if (error != 0) {
 			ic_printf(vap->iv_ic, "%s:%d: lkpi_sta_del_keys "
@@ -4531,7 +4611,7 @@ lkpi_ic_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
 
 #ifdef LKPI_80211_HW_CRYPTO
 	/* Key management. */
-	if (lkpi_hwcrypto && lhw->ops->set_key != NULL) {
+	if (lkpi_use_hwcrypto(hw) && lhw->ops->set_key != NULL) {
 		vap->iv_key_set = lkpi_iv_key_set;
 		vap->iv_key_delete = lkpi_iv_key_delete;
 		vap->iv_key_update_begin = lkpi_iv_key_update_begin;
@@ -4554,7 +4634,7 @@ lkpi_ic_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ],
 	 * Modern chipset/fw/drv will do A-MPDU in drv/fw and fail
 	 * to do so if they cannot do the crypto too.
 	 */
-	if (!lkpi_hwcrypto && IEEE80211_CONF_AMPDU_OFFLOAD(ic))
+	if (!lkpi_use_hwcrypto(hw) && IEEE80211_CONF_AMPDU_OFFLOAD(ic))
 		vap->iv_flags_ht &= ~IEEE80211_FHT_AMPDU_RX;
 #endif
 
@@ -5966,12 +6046,14 @@ lkpi_hw_crypto_prepare(struct lkpi_sta *lsta, struct ieee80211_key *k,
 {
 	struct ieee80211_tx_info *info;
 	struct ieee80211_key_conf *kc;
+	int slot;
 
 	KASSERT(lsta != NULL, ("%s: lsta is NULL", __func__));
 	KASSERT(k != NULL, ("%s: key is NULL", __func__));
 	KASSERT(skb != NULL, ("%s: skb is NULL", __func__));
 
-	kc = lsta->kc[k->wk_keyix];
+	slot = lkpi_lsta_key_slot(lsta->ni, k);
+	kc = (slot >= 0) ? lsta->kc[slot] : NULL;
 
 	info = IEEE80211_SKB_CB(skb);
 	info->control.hw_key = kc;
@@ -6010,8 +6092,10 @@ static uint8_t
 lkpi_hw_crypto_tailroom(struct lkpi_sta *lsta, struct ieee80211_key *k)
 {
 	struct ieee80211_key_conf *kc;
+	int slot;
 
-	kc = lsta->kc[k->wk_keyix];
+	slot = lkpi_lsta_key_slot(lsta->ni, k);
+	kc = (slot >= 0) ? lsta->kc[slot] : NULL;
 	if (kc == NULL)
 		return (0);
 
@@ -6060,9 +6144,14 @@ lkpi_80211_txq_tx_one(struct lkpi_sta *lsta, struct mbuf *m)
 	if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
 
 #ifdef LKPI_80211_HW_CRYPTO
-		if (lkpi_hwcrypto) {
+		if (lkpi_use_hwcrypto(lsta->hw)) {
+			int slot;
+
 			k = ieee80211_crypto_get_txkey(ni, m);
-			if (k != NULL && lsta->kc[k->wk_keyix] != NULL)
+			slot = lkpi_lsta_key_slot(ni, k);
+			if (k != NULL &&
+			    (k->wk_flags & IEEE80211_KEY_SWCRYPT) == 0 &&
+			    slot >= 0 && lsta->kc[slot] != NULL)
 				keyix = k->wk_keyix;
 		}
 #endif
@@ -6104,7 +6193,7 @@ lkpi_80211_txq_tx_one(struct lkpi_sta *lsta, struct mbuf *m)
 	}
 
 #ifdef LKPI_80211_HW_CRYPTO
-	if (lkpi_hwcrypto && keyix != IEEE80211_KEYIX_NONE)
+	if (lkpi_use_hwcrypto(hw) && keyix != IEEE80211_KEYIX_NONE)
 		tailroom = lkpi_hw_crypto_tailroom(lsta, k);
 	else
 #endif
@@ -6215,7 +6304,7 @@ lkpi_80211_txq_tx_one(struct lkpi_sta *lsta, struct mbuf *m)
 
 	sta = LSTA_TO_STA(lsta);
 #ifdef LKPI_80211_HW_CRYPTO
-	if (lkpi_hwcrypto && keyix != IEEE80211_KEYIX_NONE) {
+	if (lkpi_use_hwcrypto(hw) && keyix != IEEE80211_KEYIX_NONE) {
 		int error;
 
 		error = lkpi_hw_crypto_prepare(lsta, k, skb);
@@ -7544,7 +7633,7 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 
 	ic->ic_cryptocaps = 0;
 #ifdef LKPI_80211_HW_CRYPTO
-	if (lkpi_hwcrypto && hw->wiphy->n_cipher_suites > 0) {
+	if (lkpi_use_hwcrypto(hw) && hw->wiphy->n_cipher_suites > 0) {
 		uint32_t hwciphers;
 
 		hwciphers = 0;
@@ -7584,6 +7673,8 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 		    (lkpi_hwcrypto_tkip ? (IEEE80211_CRYPTO_TKIP |
 		    IEEE80211_CRYPTO_TKIPMIC) : 0));
 		ieee80211_set_hardware_ciphers(ic, hwciphers);
+		if ((hwciphers & IEEE80211_CRYPTO_AES_GCM_128) != 0)
+			ic->ic_sw_cryptocaps |= IEEE80211_CRYPTO_AES_GCM_128;
 	}
 #endif
 
