@@ -1112,3 +1112,196 @@ qmi_encode_struct(const struct qmi_elem_info *ei_array, uint8_t *dst,
 	return (0);
 }
 
+static const struct qmi_elem_info *
+qmi_find_ei(const struct qmi_elem_info *ei_array, uint8_t tlv_type,
+    const struct qmi_elem_info **opt_eip, const struct qmi_elem_info **len_eip)
+{
+	const struct qmi_elem_info *ei, *len_ei, *opt_ei;
+
+	opt_ei = NULL;
+	len_ei = NULL;
+	*opt_eip = NULL;
+	*len_eip = NULL;
+
+	for (ei = ei_array; ei != NULL && ei->data_type != QMI_EOTI; ei++) {
+		if (ei->data_type == QMI_OPT_FLAG) {
+			opt_ei = ei;
+			continue;
+		}
+		if (ei->data_type == QMI_DATA_LEN) {
+			len_ei = ei;
+			continue;
+		}
+		if (ei->tlv_type == tlv_type) {
+			*opt_eip = opt_ei;
+			*len_eip = len_ei;
+			return (ei);
+		}
+		opt_ei = NULL;
+		len_ei = NULL;
+	}
+	return (NULL);
+}
+
+static int
+qmi_decode_value(const struct qmi_elem_info *ei,
+    const struct qmi_elem_info *len_ei, const uint8_t *src, size_t src_len,
+    size_t *pos, void *c_struct, int dec_level);
+
+static int
+qmi_decode_nested(const struct qmi_elem_info *ei_array, const uint8_t *src,
+    size_t src_len, size_t *pos, void *c_struct, int dec_level)
+{
+	const struct qmi_elem_info *ei, *len_ei;
+	int ret;
+
+	len_ei = NULL;
+	for (ei = ei_array; ei != NULL && ei->data_type != QMI_EOTI; ei++) {
+		if (ei->data_type == QMI_OPT_FLAG)
+			continue;
+		if (ei->data_type == QMI_DATA_LEN) {
+			len_ei = ei;
+			continue;
+		}
+		ret = qmi_decode_value(ei, len_ei, src, src_len, pos, c_struct,
+		    dec_level);
+		len_ei = NULL;
+		if (ret != 0)
+			return (ret);
+	}
+	return (0);
+}
+
+static int
+qmi_decode_value(const struct qmi_elem_info *ei,
+    const struct qmi_elem_info *len_ei, const uint8_t *src, size_t src_len,
+    size_t *pos, void *c_struct, int dec_level)
+{
+	uint8_t *base;
+	void *dst;
+	size_t count, i, len_sz, nbytes, slen;
+	int ret;
+
+	if (dec_level > 8)
+		return (-EINVAL);
+
+	base = c_struct;
+	dst = base + ei->offset;
+
+	if (ei->array_type == VAR_LEN_ARRAY) {
+		if (len_ei != NULL) {
+			len_sz = len_ei->elem_size;
+			if (len_sz > src_len - *pos)
+				return (-EINVAL);
+			switch (len_sz) {
+			case 1:
+				count = src[*pos];
+				break;
+			case 2:
+				count = le16dec(src + *pos);
+				break;
+			case 4:
+				count = le32dec(src + *pos);
+				break;
+			default:
+				return (-EINVAL);
+			}
+			if (count > ei->elem_len)
+				return (-EINVAL);
+			KASSERT(__is_aligned(base + len_ei->offset,
+			    sizeof(uint32_t)),
+			    ("%s: data_len %p not aligned to %zu", __func__,
+			    base + len_ei->offset, sizeof(uint32_t)));
+			*(uint32_t *)(void *)(base + len_ei->offset) = count;
+			*pos += len_sz;
+		} else {
+			count = ei->elem_len;
+		}
+	} else {
+		count = ei->elem_len != 0 ? ei->elem_len : 1;
+	}
+
+	switch (ei->data_type) {
+	case QMI_UNSIGNED_1_BYTE:
+		if (count > src_len - *pos)
+			return (-EINVAL);
+		memcpy(dst, src + *pos, count);
+		*pos += count;
+		break;
+
+	case QMI_UNSIGNED_2_BYTE:
+		KASSERT(__is_aligned(dst, 2),
+		    ("%s: dst %p not aligned to 2", __func__, dst));
+		if (count > (src_len - *pos) / 2)
+			return (-EINVAL);
+		for (i = 0; i < count; i++)
+			((uint16_t *)dst)[i] = le16dec(src + *pos + i * 2);
+		*pos += count * 2;
+		break;
+
+	case QMI_UNSIGNED_4_BYTE:
+	case QMI_SIGNED_4_BYTE_ENUM:
+		KASSERT(__is_aligned(dst, 4),
+		    ("%s: dst %p not aligned to 4", __func__, dst));
+		if (count > (src_len - *pos) / 4)
+			return (-EINVAL);
+		for (i = 0; i < count; i++)
+			((uint32_t *)dst)[i] = le32dec(src + *pos + i * 4);
+		*pos += count * 4;
+		break;
+
+	case QMI_UNSIGNED_8_BYTE:
+		KASSERT(__is_aligned(dst, 8),
+		    ("%s: dst %p not aligned to 8", __func__, dst));
+		if (count > (src_len - *pos) / 8)
+			return (-EINVAL);
+		for (i = 0; i < count; i++)
+			((uint64_t *)dst)[i] = le64dec(src + *pos + i * 8);
+		*pos += count * 8;
+		break;
+
+	case QMI_STRING:
+		if (ei->elem_len == 0 || ei->array_type != NO_ARRAY)
+			return (-EINVAL);
+		if (dec_level > 1) {
+			if (ei->elem_len <= UINT8_MAX + 1) {
+				if (1 > src_len - *pos)
+					return (-EINVAL);
+				slen = src[(*pos)++];
+			} else {
+				if (2 > src_len - *pos)
+					return (-EINVAL);
+				slen = le16dec(src + *pos);
+				*pos += 2;
+			}
+		} else {
+			slen = src_len - *pos;
+		}
+		if (slen > src_len - *pos || slen >= ei->elem_len)
+			return (-EINVAL);
+		memcpy(dst, src + *pos, slen);
+		((char *)dst)[slen] = '\0';
+		*pos += slen;
+		break;
+
+	case QMI_STRUCT:
+		if (ei->ei_array == NULL ||
+		    (count > 0 && ei->elem_size == 0) ||
+		    ckd_mul(&nbytes, count, ei->elem_size))
+			return (-EINVAL);
+		for (i = 0; i < count; i++) {
+			ret = qmi_decode_nested(ei->ei_array, src, src_len,
+			    pos, base + ei->offset + i * ei->elem_size,
+			    dec_level + 1);
+			if (ret != 0)
+				return (ret);
+		}
+		break;
+
+	default:
+		return (-EINVAL);
+	}
+
+	return (0);
+}
+
