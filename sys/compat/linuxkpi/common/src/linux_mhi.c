@@ -1110,6 +1110,163 @@ mhi_bhie_download_amss(struct lkpi_mhi_priv *priv, const uint8_t *fw_data,
 	return (0);
 }
 
+static bool
+mhi_poll_ready(struct mhi_controller *mhi_ctrl, uint32_t *statusp)
+{
+	uint32_t ctrl, status;
+
+	ctrl = mhi_read_reg(mhi_ctrl, MHICTRL);
+	status = mhi_read_reg(mhi_ctrl, MHISTATUS);
+	*statusp = status;
+	return ((ctrl & MHICTRL_RESET_MASK) == 0 &&
+	    (status & MHISTATUS_READY_MASK) != 0);
+}
+
+static void
+mhi_reset_all_ctxts(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_chan_ctxt *cctxt;
+	struct mhi_event_ctxt *ectxt;
+	struct lkpi_mhi_chan *ch;
+	struct lkpi_mhi_er *er;
+	int i;
+
+	mtx_lock(&priv->cmd_stat_lock);
+	priv->cmd_ring.rp_idx = 0;
+	priv->cmd_ring.wp_idx = 0;
+	priv->cmd_waiting = false;
+	mtx_unlock(&priv->cmd_stat_lock);
+	memset(priv->cmd_ctxt, 0, sizeof(*priv->cmd_ctxt));
+	priv->cmd_ctxt->rbase = htole64((uint64_t)priv->cmd_ring.dma_base);
+	priv->cmd_ctxt->rlen = htole64(priv->cmd_ring.len);
+	priv->cmd_ctxt->rp = htole64((uint64_t)priv->cmd_ring.dma_base);
+	priv->cmd_ctxt->wp = htole64((uint64_t)priv->cmd_ring.dma_base);
+
+	memset(priv->chan_ctxt, 0, priv->chan_ctxt_sz);
+	for (i = 0; i < priv->num_chans; i++) {
+		ch = &priv->chans[i];
+		mtx_lock(&ch->lock);
+		ch->ring.rp_idx = 0;
+		ch->ring.wp_idx = 0;
+		ch->started = false;
+		cctxt = &priv->chan_ctxt[ch->num];
+		cctxt->chcfg = htole32(ch->chcfg);
+		cctxt->chtype = htole32(ch->dir == DMA_TO_DEVICE ?
+		    MHI_CH_TYPE_OUTBOUND : MHI_CH_TYPE_INBOUND);
+		cctxt->erindex = htole32(ch->er_idx);
+		cctxt->rbase = htole64((uint64_t)ch->ring.dma_base);
+		cctxt->rlen = htole64(ch->ring.len);
+		cctxt->rp = htole64((uint64_t)ch->ring.dma_base);
+		cctxt->wp = htole64((uint64_t)ch->ring.dma_base);
+		mtx_unlock(&ch->lock);
+	}
+
+	memset(priv->er_ctxt, 0, priv->er_ctxt_sz);
+	for (i = 0; i < priv->num_ers; i++) {
+		er = &priv->ers[i];
+		ectxt = &priv->er_ctxt[i];
+		ectxt->intmod = htole32(er->intmod);
+		ectxt->ertype = htole32(MHI_ER_TYPE_VALID);
+		ectxt->msivec = htole32((uint32_t)er->irq_idx);
+		ectxt->rbase = htole64((uint64_t)er->ring.dma_base);
+		ectxt->rlen = htole64(er->ring.len);
+		ectxt->rp = htole64((uint64_t)er->ring.dma_base);
+		ectxt->wp = htole64((uint64_t)er->ring.dma_base);
+	}
+}
+
+static int
+mhi_init_mmio(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_controller *mhi_ctrl;
+	struct lkpi_mhi_er *er;
+	uint64_t timeout_us, wp;
+	uint32_t cfg_reg, status, timeout_ms;
+	int i, ret;
+	uint8_t num_hw_ers;
+	bool ready;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	status = 0;
+	timeout_ms = mhi_ctrl->timeout_ms != 0 ? mhi_ctrl->timeout_ms : 20000;
+	timeout_us = (uint64_t)timeout_ms * USEC_PER_MSEC;
+
+	/* Wait for MHI RESET to clear and READY bit to be set */
+	ret = read_poll_timeout(mhi_poll_ready, ready, ready,
+	    10 * USEC_PER_MSEC, timeout_us, false, mhi_ctrl, &status);
+	if (ret != 0) {
+		printf("linuxkpi_mhi: timed out waiting for MHI READY "
+		    "(mhistatus=0x%x)\n", status);
+		return (ret);
+	}
+
+	/*
+	 * Program MHICFG NER (bits 23:16) and NHWER (bits 31:24), preserving
+	 * NCH/NHWCH.
+	 */
+	num_hw_ers = 0;
+	for (i = 0; i < priv->num_ers; i++) {
+		if (priv->ers[i].hw_ev)
+			num_hw_ers++;
+	}
+	cfg_reg = mhi_read_reg(mhi_ctrl, MHICFG);
+	cfg_reg &= ~0xffff0000u;
+	cfg_reg |= ((uint32_t)num_hw_ers << 24) |
+	    ((uint32_t)priv->num_ers << 16);
+	mhi_write_reg(mhi_ctrl, MHICFG, cfg_reg);
+
+	/* Program context base addresses and IOVA limits */
+	mhi_write_reg64(mhi_ctrl, CCABAP_LOWER, (uint64_t)priv->chan_ctxt_dma);
+	mhi_write_reg64(mhi_ctrl, ECABAP_LOWER, (uint64_t)priv->er_ctxt_dma);
+	mhi_write_reg64(mhi_ctrl, CRCBAP_LOWER, (uint64_t)priv->cmd_ctxt_dma);
+	mhi_write_reg64(mhi_ctrl, MHICTRLBASE_LOWER,
+	    (uint64_t)mhi_ctrl->iova_start);
+	mhi_write_reg64(mhi_ctrl, MHICTRLLIMIT_LOWER,
+	    (uint64_t)mhi_ctrl->iova_stop);
+	mhi_write_reg64(mhi_ctrl, MHIDATABASE_LOWER,
+	    (uint64_t)mhi_ctrl->iova_start);
+	mhi_write_reg64(mhi_ctrl, MHIDATALIMIT_LOWER,
+	    (uint64_t)mhi_ctrl->iova_stop);
+
+	/*
+	 * Fully restore command, channel, and event contexts before entering
+	 * M0, as hardware mutates context state fields during runtime.
+	 */
+	mhi_reset_all_ctxts(priv);
+
+	/*
+	 * Expose (nelem - 1) free event descriptors to the device on each
+	 * event ring by setting ectxt->wp to slot (nelem - 1) while ectxt->rp
+	 * starts at slot 0.
+	 */
+	for (i = 0; i < priv->num_ers; i++) {
+		er = &priv->ers[i];
+		er->ring.rp_idx = 0;
+		er->ring.wp_idx = er->ring.nelem - 1;
+		wp = (uint64_t)er->ring.dma_base +
+		    (uint64_t)er->ring.wp_idx *
+		    sizeof(struct mhi_ring_element);
+		priv->er_ctxt[i].wp = htole64(wp);
+		mhi_write_db(mhi_ctrl, er->ring.db_off, wp);
+	}
+
+	/* Transition device to M0 */
+	mhi_set_state(mhi_ctrl, MHI_STATE_M0);
+	ret = mhi_wait_state(priv, MHI_STATE_M0, timeout_ms);
+	if (ret != 0) {
+		printf("linuxkpi_mhi: timed out waiting for M0 "
+		    "(mhistatus=0x%x)\n",
+		    mhi_read_reg(mhi_ctrl, MHISTATUS));
+		return (ret);
+	}
+
+	mtx_lock(&priv->wake_lock);
+	priv->wake_cnt = 0;
+	mhi_wake_set_db_locked(priv, true, true);
+	mtx_unlock(&priv->wake_lock);
+	return (0);
+}
+
 struct mhi_controller *
 linuxkpi_mhi_alloc_controller(void)
 {
