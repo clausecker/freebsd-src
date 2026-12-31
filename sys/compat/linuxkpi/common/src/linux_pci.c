@@ -1454,6 +1454,7 @@ lkpi_pci_msi_desc_alloc(unsigned int irq)
 	struct msi_desc *desc;
 	struct pci_devinfo *dinfo;
 	struct pcicfg_msi *msi;
+	uint32_t base_data;
 	int vec;
 
 	dev = lkpi_pci_find_irq_dev(irq);
@@ -1487,7 +1488,16 @@ lkpi_pci_msi_desc_alloc(unsigned int irq)
 
 	desc->pci.msi_attrib.is_64 =
 	   (msi->msi_ctrl & PCIM_MSICTRL_64BIT) ? true : false;
-	desc->msg.data = msi->msi_data + vec;
+	/*
+	 * pci_setup_intr() populates msi_data from whichever vector has its
+	 * handler registered first.  Mask off any vector offset in the low
+	 * log2(msi_alloc) bits per PCI Multi-MSI alignment rules before adding
+	 * vec.
+	 */
+	base_data = msi->msi_data;
+	if (msi->msi_alloc > 1 && powerof2(msi->msi_alloc))
+		base_data = rounddown2(base_data, (uint32_t)msi->msi_alloc);
+	desc->msg.data = base_data + vec;
 
 	return (desc);
 }
