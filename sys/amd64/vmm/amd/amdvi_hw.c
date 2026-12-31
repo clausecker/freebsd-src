@@ -143,6 +143,8 @@ struct amdvi_intmap {
 };
 static LIST_HEAD(, amdvi_intmap) amdvi_intmap_head =
     LIST_HEAD_INITIALIZER(amdvi_intmap_head);
+static LIST_HEAD(, amdvi_intmap) amdvi_intmap_retired =
+    LIST_HEAD_INITIALIZER(amdvi_intmap_retired);
 static struct sx amdvi_ir_lock;
 SX_SYSINIT(amdvi_ir_lock, &amdvi_ir_lock, "amdvi_ir");
 
@@ -480,7 +482,7 @@ amdvi_cmp_wait(struct amdvi_softc *softc)
 	return (status);
 }
 
-static void
+static int
 amdvi_wait(struct amdvi_softc *softc)
 {
 	struct amdvi_ctrl *ctrl;
@@ -493,11 +495,11 @@ amdvi_wait(struct amdvi_softc *softc)
 	KASSERT(ctrl != NULL, ("ctrl is NULL"));
 	/* Don't wait if h/w is not enabled. */
 	if ((ctrl->control & AMDVI_CTRL_EN) == 0)
-		return;
+		return (0);
 
 	for (i = 0; i < 10; i++) {
 		if (amdvi_cmp_wait(softc))
-			return;
+			return (0);
 	}
 
 	device_printf(softc->dev, "Error: completion failed"
@@ -505,6 +507,7 @@ amdvi_wait(struct amdvi_softc *softc)
 		      ctrl->cmd_tail, ctrl->cmd_head);
 	/* Dump the last command. */
 	amdvi_dump_cmds(softc, 1);
+	return (ETIMEDOUT);
 }
 
 static void
@@ -1011,6 +1014,11 @@ amdvi_teardown_hw(struct amdvi_softc *softc)
 			free(im->table, M_AMDVI);
 			free(im, M_AMDVI);
 		}
+		LIST_FOREACH_SAFE(im, &amdvi_intmap_retired, next, tmp) {
+			LIST_REMOVE(im, next);
+			free(im->table, M_AMDVI);
+			free(im, M_AMDVI);
+		}
 		dte = amdvi_dte;
 		amdvi_dte = NULL;
 		sx_xunlock(&amdvi_ir_lock);
@@ -1070,7 +1078,7 @@ amdvi_do_inv_domain(uint16_t domain_id, bool create)
 		mtx_lock(&softc->cmd_lock);
 		if ((softc->ctrl->control & AMDVI_CTRL_EN) != 0) {
 			amdvi_inv_domain(softc, domain_id);
-			amdvi_wait(softc);
+			(void)amdvi_wait(softc);
 		}
 		mtx_unlock(&softc->cmd_lock);
 	}
@@ -1422,12 +1430,13 @@ amdvi_write_dte_intmap(struct amdvi_softc *softc, uint16_t devid,
 		amdvi_write_one_dte_intmap(alias_id, im);
 }
 
-static void
+static int
 amdvi_inv_intmap(struct amdvi_softc *softc, uint16_t devid)
 {
 	uint16_t alias_id = 0;
 	uint8_t cfg_data = 0;
 	bool has_alias = false;
+	int error = 0;
 
 	KASSERT(softc != NULL, ("softc is NULL"));
 	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
@@ -1440,9 +1449,10 @@ amdvi_inv_intmap(struct amdvi_softc *softc, uint16_t devid)
 			amdvi_cmd_inv_dte(softc, alias_id);
 			amdvi_cmd_inv_intr_map(softc, alias_id);
 		}
-		amdvi_wait(softc);
+		error = amdvi_wait(softc);
 	}
 	mtx_unlock(&softc->cmd_lock);
+	return (error);
 }
 
 static int
@@ -1453,7 +1463,7 @@ amdvi_map_msi(void *arg __unused, device_t dev __unused, uint16_t devid,
 	struct amdvi_intmap *im;
 	size_t table_sz;
 	void *table;
-	int i;
+	int error, i;
 
 	if (!amdvi_enable_intrmap)
 		return (EOPNOTSUPP);
@@ -1503,7 +1513,16 @@ amdvi_map_msi(void *arg __unused, device_t dev __unused, uint16_t devid,
 		 * no stale entry can be observed mid-update.
 		 */
 		amdvi_write_dte_intmap(softc, devid, NULL);
-		amdvi_inv_intmap(softc, devid);
+		error = amdvi_inv_intmap(softc, devid);
+		if (error != 0) {
+			device_printf(softc->dev,
+			    "IntTab invalidation timed out for devid 0x%x; "
+			    "retiring table\n", devid);
+			LIST_REMOVE(im, next);
+			LIST_INSERT_HEAD(&amdvi_intmap_retired, im, next);
+			sx_xunlock(&amdvi_ir_lock);
+			return (error);
+		}
 		bzero(im->table, table_sz);
 	}
 
@@ -1544,7 +1563,17 @@ amdvi_map_msi(void *arg __unused, device_t dev __unused, uint16_t devid,
 
 	atomic_thread_fence_rel();
 	amdvi_write_dte_intmap(softc, devid, im);
-	amdvi_inv_intmap(softc, devid);
+	error = amdvi_inv_intmap(softc, devid);
+	if (error != 0) {
+		amdvi_write_dte_intmap(softc, devid, NULL);
+		device_printf(softc->dev,
+		    "IntTab activation invalidation timed out for devid 0x%x; "
+		    "retiring table\n", devid);
+		LIST_REMOVE(im, next);
+		LIST_INSERT_HEAD(&amdvi_intmap_retired, im, next);
+		sx_xunlock(&amdvi_ir_lock);
+		return (error);
+	}
 	sx_xunlock(&amdvi_ir_lock);
 
 	return (0);
@@ -1555,6 +1584,7 @@ amdvi_unmap_msi(void *arg __unused, device_t dev __unused, uint16_t devid)
 {
 	struct amdvi_softc *softc;
 	struct amdvi_intmap *im;
+	int error;
 
 	sx_xlock(&amdvi_ir_lock);
 	im = amdvi_intmap_find_locked(devid);
@@ -1567,7 +1597,20 @@ amdvi_unmap_msi(void *arg __unused, device_t dev __unused, uint16_t devid)
 	softc = amdvi_find_iommu(devid);
 	if (softc != NULL && amdvi_dte != NULL) {
 		amdvi_write_dte_intmap(softc, devid, NULL);
-		amdvi_inv_intmap(softc, devid);
+		error = amdvi_inv_intmap(softc, devid);
+		if (error != 0) {
+			/*
+			 * The IOMMU may still hold a cached DTE/IRTE
+			 * referencing im->table.  Retire it until the IOMMU
+			 * is disabled in amdvi_teardown_hw().
+			 */
+			device_printf(softc->dev,
+			    "IntTab invalidation timed out for devid 0x%x; "
+			    "deferring table free\n", devid);
+			LIST_INSERT_HEAD(&amdvi_intmap_retired, im, next);
+			sx_xunlock(&amdvi_ir_lock);
+			return (error);
+		}
 	}
 	sx_xunlock(&amdvi_ir_lock);
 
@@ -1691,7 +1734,7 @@ amdvi_inv_device(struct amdvi_softc *softc, uint16_t devid)
 			amdvi_cmd_inv_dte(softc, alias_id);
 		if (iotlb)
 			amdvi_cmd_inv_iotlb(softc, devid);
-		amdvi_wait(softc);
+		(void)amdvi_wait(softc);
 	}
 	mtx_unlock(&softc->cmd_lock);
 }
@@ -1826,7 +1869,7 @@ amdvi_enable(void)
 			SLIST_FOREACH(dom, &dom_head, next)
 				amdvi_inv_domain(softc, dom->id);
 		}
-		amdvi_wait(softc);
+		(void)amdvi_wait(softc);
 		mtx_unlock(&softc->cmd_lock);
 	}
 }
