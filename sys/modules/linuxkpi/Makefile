@@ -45,7 +45,7 @@ SRCS=	linux_compat.c \
 SRCS+=	opt_acpi.h acpi_if.h linux_acpi.c
 .endif
 
-SRCS+=	fb_if.h opt_ddb.h
+SRCS+=	fb_if.h ofw_bus_if.h opt_ddb.h opt_platform.h
 SRCS+=	${LINUXKPI_GENSRCS}
 
 CFLAGS+= ${LINUXKPI_INCLUDES}

@@ -30,4 +30,12 @@
 
 #include <linux/kobject.h>
 
+bool linuxkpi_of_machine_is_compatible(const char *compat);
+
+static inline bool
+of_machine_is_compatible(const char *compat)
+{
+	return (linuxkpi_of_machine_is_compatible(compat));
+}
+
 #endif

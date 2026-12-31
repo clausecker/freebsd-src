@@ -29,6 +29,7 @@
 
 #include <sys/cdefs.h>
 #include "opt_global.h"
+#include "opt_platform.h"
 #include "opt_stack.h"
 
 #include <sys/param.h>
@@ -67,6 +68,9 @@
 #include <machine/cputypes.h>
 #include <machine/md_var.h>
 #endif
+#ifdef FDT
+#include <dev/ofw/ofw_bus_subr.h>
+#endif
 
 #include <linux/kobject.h>
 #include <linux/cpu.h>
@@ -101,6 +105,7 @@
 #include <linux/seq_file.h>
 #include <linux/uuid.h>
 #include <linux/mod_devicetable.h>
+#include <linux/of.h>
 
 #if defined(__amd64__)
 #include <asm/cpu_device_id.h>
@@ -2932,6 +2937,19 @@ lkpi_xen_pv_domain(void)
 #ifdef XENHVM
 	return (xen_pv_domain());
 #else
+	return (false);
+#endif
+}
+
+bool
+linuxkpi_of_machine_is_compatible(const char *compat)
+{
+#ifdef FDT
+	if (compat == NULL)
+		return (false);
+	return (ofw_bus_is_machine_compatible(compat));
+#else
+	(void)compat;
 	return (false);
 #endif
 }
