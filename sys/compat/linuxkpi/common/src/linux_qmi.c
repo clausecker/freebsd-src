@@ -189,3 +189,215 @@ struct lkpi_qmi_priv {
 
 static struct sx qrtr_lock;
 SX_SYSINIT(lkpi_qrtr_lock, &qrtr_lock, "lkpiqrtr");
+static LIST_HEAD(qrtr_endpoints);
+static LIST_HEAD(qrtr_nodes);
+static LIST_HEAD(qrtr_handles);
+static uint32_t qrtr_next_nid = 2;
+static uint32_t qrtr_next_port = QRTR_MIN_CLIENT_PORT;
+
+static struct lkpi_qrtr_endpoint *
+qrtr_find_ep_by_mhi_locked(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_qrtr_endpoint *ep;
+
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	list_for_each_entry(ep, &qrtr_endpoints, list) {
+		if (ep->mhi_ctrl == mhi_ctrl)
+			return (ep);
+	}
+	return (NULL);
+}
+
+static struct lkpi_qrtr_node *
+qrtr_find_node_by_host_nid_locked(uint32_t host_nid)
+{
+	struct lkpi_qrtr_node *qnode;
+
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	list_for_each_entry(qnode, &qrtr_nodes, list) {
+		if (qnode->host_nid == host_nid)
+			return (qnode);
+	}
+	return (NULL);
+}
+
+static struct lkpi_qrtr_node *
+qrtr_find_node_by_wire_locked(struct mhi_controller *mhi_ctrl,
+    uint32_t wire_nid)
+{
+	struct lkpi_qrtr_node *qnode;
+
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	list_for_each_entry(qnode, &qrtr_nodes, list) {
+		if (qnode->mhi_ctrl == mhi_ctrl && qnode->wire_nid == wire_nid)
+			return (qnode);
+	}
+	return (NULL);
+}
+
+static bool
+qrtr_host_nid_in_use_locked(uint32_t host_nid)
+{
+	if (host_nid == 0 || host_nid == QRTR_HOST_NODE ||
+	    host_nid >= QRTR_PORT_CTRL)
+		return (true);
+	return (qrtr_find_node_by_host_nid_locked(host_nid) != NULL);
+}
+
+static int
+qrtr_resolve_wire_node_locked(struct mhi_controller *mhi_ctrl,
+    uint32_t wire_nid, uint32_t *host_nidp)
+{
+	struct lkpi_qrtr_node *qnode;
+	uint32_t cand, next, tries;
+
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	if (qrtr_find_ep_by_mhi_locked(mhi_ctrl) == NULL)
+		return (-ENODEV);
+	qnode = qrtr_find_node_by_wire_locked(mhi_ctrl, wire_nid);
+	if (qnode != NULL) {
+		*host_nidp = qnode->host_nid;
+		return (0);
+	}
+
+	if (!qrtr_host_nid_in_use_locked(wire_nid)) {
+		cand = wire_nid;
+	} else {
+		cand = 0;
+		for (tries = 0; tries < 0x10000; tries++) {
+			next = qrtr_next_nid++;
+			if (qrtr_next_nid >= QRTR_PORT_CTRL)
+				qrtr_next_nid = 2;
+			if (!qrtr_host_nid_in_use_locked(next)) {
+				cand = next;
+				break;
+			}
+		}
+		if (cand == 0)
+			return (-ENOSPC);
+	}
+
+	qnode = malloc(sizeof(*qnode), M_LKPIQMI, M_WAITOK | M_ZERO);
+	qnode->mhi_ctrl = mhi_ctrl;
+	qnode->wire_nid = wire_nid;
+	qnode->host_nid = cand;
+	list_add_tail(&qnode->list, &qrtr_nodes);
+	*host_nidp = cand;
+	return (0);
+}
+
+static int
+qrtr_alloc_port_locked(uint32_t *portp)
+{
+	struct lkpi_qmi_priv *priv;
+	uint32_t cand, tries;
+	bool in_use;
+
+	/*
+	 * Allocate a client port in [QRTR_MIN_CLIENT_PORT, INT_MAX) so
+	 * (int)local_port also serves directly as handle->sock for
+	 * kernel_connect().
+	 */
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	for (tries = 0; tries < 0x10000; tries++) {
+		cand = qrtr_next_port++;
+		if (qrtr_next_port >= (uint32_t)INT_MAX)
+			qrtr_next_port = QRTR_MIN_CLIENT_PORT;
+
+		in_use = false;
+		list_for_each_entry(priv, &qrtr_handles, list) {
+			if (priv->local_port == cand) {
+				in_use = true;
+				break;
+			}
+		}
+		if (!in_use) {
+			*portp = cand;
+			return (0);
+		}
+	}
+	return (-ENOSPC);
+}
+
+static void
+qrtr_format_frame(uint8_t *buf, uint32_t type, uint32_t src_node,
+    uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+    const void *payload, size_t payload_len)
+{
+	struct qrtr_hdr_v1 *hdr;
+
+	hdr = (struct qrtr_hdr_v1 *)buf;
+	hdr->version = htole32(QRTR_PROTO_VER_1);
+	hdr->type = htole32(type);
+	hdr->src_node_id = htole32(src_node);
+	hdr->src_port_id = htole32(src_port);
+	hdr->confirm_rx = 0;
+	hdr->size = htole32((uint32_t)payload_len);
+	hdr->dst_node_id = htole32(dst_node);
+	hdr->dst_port_id = htole32(dst_port);
+
+	if (payload != NULL && payload_len > 0)
+		memcpy(buf + sizeof(*hdr), payload, payload_len);
+}
+
+#define	QRTR_CTRL_FRAME_LEN	\
+	roundup2(sizeof(struct qrtr_hdr_v1) + sizeof(struct qrtr_ctrl_pkt), 4)
+
+static int
+qrtr_send_ctrl(struct mhi_controller *mhi_ctrl, uint32_t type,
+    uint32_t src_node, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+    const struct qrtr_ctrl_pkt *pkt)
+{
+	uint8_t frame[QRTR_CTRL_FRAME_LEN];
+
+	if (mhi_ctrl == NULL)
+		return (-ENODEV);
+	memset(frame, 0, sizeof(frame));
+	qrtr_format_frame(frame, type, src_node, src_port, dst_node, dst_port,
+	    pkt, sizeof(*pkt));
+	return (linuxkpi_mhi_ipcr_send(mhi_ctrl, frame, sizeof(frame)));
+}
+
+static void
+qrtr_send_hello(struct mhi_controller *mhi_ctrl)
+{
+	struct qrtr_ctrl_pkt pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.cmd = htole32(QRTR_TYPE_HELLO);
+	(void)qrtr_send_ctrl(mhi_ctrl, QRTR_TYPE_HELLO, QRTR_HOST_NODE,
+	    QRTR_PORT_CTRL, QRTR_NODE_BCAST, QRTR_PORT_CTRL, &pkt);
+}
+
+static void
+qrtr_send_resume_tx(struct mhi_controller *mhi_ctrl, uint32_t local_node,
+    uint32_t local_port, uint32_t remote_node)
+{
+	struct qrtr_ctrl_pkt pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.cmd = htole32(QRTR_TYPE_RESUME_TX);
+	pkt.client.node = htole32(local_node);
+	pkt.client.port = htole32(local_port);
+	(void)qrtr_send_ctrl(mhi_ctrl, QRTR_TYPE_RESUME_TX, local_node,
+	    QRTR_PORT_CTRL, remote_node, QRTR_PORT_CTRL, &pkt);
+}
+
+static void
+qrtr_send_del_client_locked(uint32_t local_port)
+{
+	struct lkpi_qrtr_endpoint *ep;
+	struct qrtr_ctrl_pkt pkt;
+
+	sx_assert(&qrtr_lock, SA_XLOCKED);
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.cmd = htole32(QRTR_TYPE_DEL_CLIENT);
+	pkt.client.node = htole32(QRTR_HOST_NODE);
+	pkt.client.port = htole32(local_port);
+	list_for_each_entry(ep, &qrtr_endpoints, list) {
+		(void)qrtr_send_ctrl(ep->mhi_ctrl, QRTR_TYPE_DEL_CLIENT,
+		    QRTR_HOST_NODE, QRTR_PORT_CTRL, QRTR_NODE_BCAST,
+		    QRTR_PORT_CTRL, &pkt);
+	}
+}
+
