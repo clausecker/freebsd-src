@@ -336,6 +336,134 @@ struct lkpi_mhi_priv {
 	bool				powered_up;
 };
 
+static inline uint32_t
+mhi_read_reg(struct mhi_controller *mhi_ctrl, uint32_t off)
+{
+	uint32_t val;
+
+	val = 0;
+	mhi_ctrl->read_reg(mhi_ctrl, (char *)mhi_ctrl->regs + off, &val);
+	return (val);
+}
+
+static inline void
+mhi_write_reg(struct mhi_controller *mhi_ctrl, uint32_t off, uint32_t val)
+{
+	mhi_ctrl->write_reg(mhi_ctrl, (char *)mhi_ctrl->regs + off, val);
+}
+
+static inline void
+mhi_write_reg64(struct mhi_controller *mhi_ctrl, uint32_t low_off, uint64_t val)
+{
+	mhi_write_reg(mhi_ctrl, low_off + 4, upper_32_bits(val));
+	mhi_write_reg(mhi_ctrl, low_off, lower_32_bits(val));
+}
+
+/*
+ * Write a 64-bit MHI doorbell register.  In MHI hardware, writing the lower
+ * 32-bit half (off + 0) latches the full 64-bit value and rings the doorbell,
+ * so the upper 32 bits (off + 4) must always be written first.
+ */
+static inline void
+mhi_write_db(struct mhi_controller *mhi_ctrl, uint32_t off, uint64_t val)
+{
+	mhi_write_reg(mhi_ctrl, off + 4, upper_32_bits(val));
+	mhi_write_reg(mhi_ctrl, off, lower_32_bits(val));
+}
+
+/*
+ * Validate a sub-block offset read from the MHI MMIO header (CHDBOFF, ERDBOFF,
+ * BHI_OFFSET, BHIE_OFFSET).  Offset 0 indicates an unimplemented sub-block (and
+ * overlaps the fixed MHI header at offset 0), while 0xffffffffu indicates a
+ * failed PCIe MMIO read (e.g. link down or master abort).
+ */
+static bool
+mhi_reg_range_valid(struct mhi_controller *mhi_ctrl, uint32_t off, size_t len)
+{
+	if (off == 0 || off == 0xffffffffu)
+		return (false);
+	if (off > mhi_ctrl->reg_len || len > mhi_ctrl->reg_len - off)
+		return (false);
+	return (true);
+}
+
+static uint32_t
+mhi_get_ee(struct lkpi_mhi_priv *priv)
+{
+	return (mhi_read_reg(priv->mhi_ctrl, priv->bhi_off + BHI_EXECENV));
+}
+
+static uint32_t
+mhi_get_state(struct lkpi_mhi_priv *priv)
+{
+	uint32_t status;
+
+	status = mhi_read_reg(priv->mhi_ctrl, MHISTATUS);
+	return ((status & MHISTATUS_MHISTATE_MASK) >> MHISTATUS_MHISTATE_SHIFT);
+}
+
+static void
+mhi_set_state(struct mhi_controller *mhi_ctrl, uint32_t state)
+{
+	uint32_t val;
+
+	val = mhi_read_reg(mhi_ctrl, MHICTRL);
+	val &= ~MHICTRL_MHISTATE_MASK;
+	val |= (state << MHICTRL_MHISTATE_SHIFT) & MHICTRL_MHISTATE_MASK;
+	mhi_write_reg(mhi_ctrl, MHICTRL, val);
+}
+
+static int
+mhi_wait_state(struct lkpi_mhi_priv *priv, uint32_t target, uint32_t timeout_ms)
+{
+	uint64_t timeout_us;
+	uint32_t state;
+
+	timeout_us = (uint64_t)timeout_ms * USEC_PER_MSEC;
+	return (read_poll_timeout(mhi_get_state, state, state == target,
+	    10 * USEC_PER_MSEC, timeout_us, false, priv));
+}
+
+static void
+mhi_wake_set_db_locked(struct lkpi_mhi_priv *priv, bool assert, bool force)
+{
+	mtx_assert(&priv->wake_lock, MA_OWNED);
+	if (!force && priv->wake_set == assert)
+		return;
+	priv->wake_set = assert;
+	mhi_write_db(priv->mhi_ctrl,
+	    priv->chdb_off + 8 * MHI_DEV_WAKE_DB, assert ? 1 : 0);
+}
+
+/*
+ * Track host wake references and assert MHI_DEV_WAKE_DB only on a
+ * deasserted -> asserted transition.  This transport keeps the device awake in
+ * M0 across active sessions (wake is only dropped on M1 -> M2 when wake_cnt is
+ * 0, on M3 suspend, or on power-down), avoiding redundant doorbell writes on
+ * every ath11k PCI register access.
+ */
+static bool
+mhi_wake_get(struct lkpi_mhi_priv *priv)
+{
+	bool was_set;
+
+	mtx_lock(&priv->wake_lock);
+	was_set = priv->wake_set;
+	priv->wake_cnt++;
+	mhi_wake_set_db_locked(priv, true, false);
+	mtx_unlock(&priv->wake_lock);
+	return (was_set);
+}
+
+static void
+mhi_wake_put(struct lkpi_mhi_priv *priv)
+{
+	mtx_lock(&priv->wake_lock);
+	if (priv->wake_cnt > 0)
+		priv->wake_cnt--;
+	mtx_unlock(&priv->wake_lock);
+}
+
 struct mhi_controller *
 linuxkpi_mhi_alloc_controller(void)
 {
