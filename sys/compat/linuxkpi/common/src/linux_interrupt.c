@@ -38,6 +38,7 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/rman.h>
+#include <sys/taskqueue.h>
 
 struct lkpi_irq_res {
 	struct list_head	links;
@@ -46,13 +47,17 @@ struct lkpi_irq_res {
 	struct resource		*res;
 	void			*tag;
 	struct mtx		lock;
+	struct task		resend_task;
 	uint64_t		pass_gen;
 	int			rid;
 	u_int			refcnt;
+	uint32_t		disable_depth;
 	uint32_t		sync_waiters;
 	bool			shared;
 	bool			setting_up;
+	bool			pending;
 	bool			running;
+	bool			intx_masked;
 };
 
 struct irq_ent {
@@ -72,6 +77,28 @@ struct irq_ent {
 static struct mtx lkpi_irq_list_lock;
 MTX_SYSINIT(lkpi_irq_list_lock, &lkpi_irq_list_lock, "lkpi_irq_list", MTX_DEF);
 static LIST_HEAD(lkpi_irq_res_list);
+static struct taskqueue *lkpi_irq_tq;
+
+static void
+lkpi_irq_tq_init(void *arg __unused)
+{
+	lkpi_irq_tq = taskqueue_create("lkpi_irq", M_WAITOK,
+	    taskqueue_thread_enqueue, &lkpi_irq_tq);
+	(void)taskqueue_start_threads(&lkpi_irq_tq, 1, PI_NET, "lkpi_irq");
+}
+SYSINIT(lkpi_irq_tq_init, SI_SUB_TASKQ, SI_ORDER_THIRD,
+    lkpi_irq_tq_init, NULL);
+
+static void
+lkpi_irq_tq_uninit(void *arg __unused)
+{
+	if (lkpi_irq_tq != NULL) {
+		taskqueue_free(lkpi_irq_tq);
+		lkpi_irq_tq = NULL;
+	}
+}
+SYSUNINIT(lkpi_irq_tq_uninit, SI_SUB_TASKQ, SI_ORDER_THIRD,
+    lkpi_irq_tq_uninit, NULL);
 
 static inline int
 lkpi_irq_rid(struct device *dev, unsigned int irq)
@@ -121,60 +148,171 @@ lkpi_irq_default_primary_handler(int irq __unused, void *arg __unused)
 	return (IRQ_WAKE_THREAD);
 }
 
+static void
+lkpi_ires_intx_mask_locked(struct lkpi_irq_res *ires)
+{
+	uint16_t cmd;
+
+	mtx_assert(&ires->lock, MA_OWNED);
+	if (ires->rid != 0)
+		return;
+	cmd = pci_read_config(ires->dev->bsddev, PCIR_COMMAND, 2);
+	if ((cmd & PCIM_CMD_INTxDIS) == 0) {
+		pci_write_config(ires->dev->bsddev, PCIR_COMMAND,
+		    cmd | PCIM_CMD_INTxDIS, 2);
+		cmd = pci_read_config(ires->dev->bsddev, PCIR_COMMAND, 2);
+	}
+	if ((cmd & PCIM_CMD_INTxDIS) != 0)
+		ires->intx_masked = true;
+}
+
+static bool
+lkpi_ires_intx_unmask_locked(struct lkpi_irq_res *ires)
+{
+	uint16_t cmd;
+
+	mtx_assert(&ires->lock, MA_OWNED);
+	if (!ires->intx_masked)
+		return (false);
+	cmd = pci_read_config(ires->dev->bsddev, PCIR_COMMAND, 2);
+	pci_write_config(ires->dev->bsddev, PCIR_COMMAND,
+	    cmd & ~PCIM_CMD_INTxDIS, 2);
+	ires->intx_masked = false;
+	return (true);
+}
+
+static bool
+lkpi_ires_enable_locked(struct lkpi_irq_res *ires)
+{
+	mtx_assert(&ires->lock, MA_OWNED);
+	if (ires->disable_depth == 0)
+		return (false);
+	ires->disable_depth--;
+	if (ires->disable_depth > 0)
+		return (false);
+	if (lkpi_ires_intx_unmask_locked(ires)) {
+		ires->pending = false;
+		return (false);
+	}
+	return (ires->pending && !ires->running && lkpi_irq_tq != NULL);
+}
+
 /*
  * Dispatch all Linux IRQ handlers (and optional threaded handlers) attached
  * to an IRQ resource in a single pass, matching Linux's
  * __handle_irq_event_percpu().
+ *
+ * disable_irq_nosync() may be called from inside an ithread (e.g. NAPI /
+ * tasklet scheduling), where calling bus_teardown_intr() would self-deadlock
+ * on iev_rmh and drop edge-triggered MSIs.  Instead, we use lazy software
+ * disabling: if disable_irq_nosync() is called during a pass, remaining
+ * sibling handlers on a shared vector still run in the current pass, and
+ * subsequent interrupts while ires->disable_depth > 0 latch
+ * ires->pending = true until enable_irq() schedules ires->resend_task on
+ * lkpi_irq_tq.  For level-triggered legacy INTx (rid == 0), set
+ * PCIM_CMD_INTxDIS in the PCI command register to prevent an interrupt storm
+ * until enable_irq() clears it.
  */
 static void
-lkpi_ires_dispatch(struct lkpi_irq_res *ires)
+lkpi_ires_dispatch(struct lkpi_irq_res *ires, bool is_resend)
 {
 	struct irq_ent *found, *irqe;
 	uint64_t pass;
 
 	mtx_lock(&ires->lock);
+	if (is_resend && !ires->pending) {
+		mtx_unlock(&ires->lock);
+		return;
+	}
+	if (ires->disable_depth > 0) {
+		if (ires->rid == 0)
+			lkpi_ires_intx_mask_locked(ires);
+		if (!ires->intx_masked)
+			ires->pending = true;
+		mtx_unlock(&ires->lock);
+		return;
+	}
 	if (ires->running) {
+		ires->pending = true;
 		mtx_unlock(&ires->lock);
 		return;
 	}
 	ires->running = true;
-	pass = ++ires->pass_gen;
+
 	for (;;) {
-		found = NULL;
-		list_for_each_entry(irqe, &ires->handlers, res_links) {
-			if (!irqe->tearing_down && irqe->pass_gen < pass) {
-				found = irqe;
-				break;
+		ires->pending = false;
+		pass = ++ires->pass_gen;
+		for (;;) {
+			found = NULL;
+			list_for_each_entry(irqe, &ires->handlers, res_links) {
+				if (!irqe->tearing_down &&
+				    irqe->pass_gen < pass) {
+					found = irqe;
+					break;
+				}
 			}
-		}
-		if (found == NULL)
-			break;
-		found->pass_gen = pass;
-		found->running = true;
-		mtx_unlock(&ires->lock);
+			if (found == NULL)
+				break;
+			found->pass_gen = pass;
+			found->running = true;
+			mtx_unlock(&ires->lock);
 
-		if (found->handler(found->irq, found->arg) ==
-		    IRQ_WAKE_THREAD && found->thread_handler != NULL) {
-			THREAD_SLEEPING_OK();
-			found->thread_handler(found->irq, found->arg);
-			THREAD_NO_SLEEPING();
+			if (found->handler(found->irq, found->arg) ==
+			    IRQ_WAKE_THREAD && found->thread_handler != NULL) {
+				THREAD_SLEEPING_OK();
+				found->thread_handler(found->irq, found->arg);
+				THREAD_NO_SLEEPING();
+			}
+
+			mtx_lock(&ires->lock);
+			found->running = false;
+			if (found->tearing_down)
+				wakeup(found);
 		}
 
-		mtx_lock(&ires->lock);
-		found->running = false;
-		if (found->tearing_down)
-			wakeup(found);
+		if (!ires->pending || ires->disable_depth > 0) {
+			if (ires->disable_depth > 0 && ires->pending &&
+			    ires->rid == 0) {
+				lkpi_ires_intx_mask_locked(ires);
+				if (ires->intx_masked)
+					ires->pending = false;
+			}
+			ires->running = false;
+			wakeup(ires);
+			mtx_unlock(&ires->lock);
+			return;
+		}
 	}
-	ires->running = false;
-	wakeup(ires);
-	mtx_unlock(&ires->lock);
 }
 
 static void
 lkpi_ires_intr(void *arg)
 {
-	if (linux_set_current_flags(curthread, M_NOWAIT) == 0)
-		lkpi_ires_dispatch(arg);
+	struct lkpi_irq_res *ires;
+	bool enqueue;
+
+	ires = arg;
+	if (linux_set_current_flags(curthread, M_NOWAIT) == 0) {
+		lkpi_ires_dispatch(ires, false);
+		return;
+	}
+	enqueue = false;
+	mtx_lock(&ires->lock);
+	ires->pending = true;
+	if (ires->disable_depth == 0 && !ires->running && lkpi_irq_tq != NULL)
+		enqueue = true;
+	mtx_unlock(&ires->lock);
+	if (enqueue)
+		taskqueue_enqueue(lkpi_irq_tq, &ires->resend_task);
+}
+
+static void
+lkpi_irq_resend_cb(void *context, int pending __unused)
+{
+	linux_set_current(curthread);
+	THREAD_NO_SLEEPING();
+	lkpi_ires_dispatch(context, true);
+	THREAD_SLEEPING_OK();
 }
 
 static struct lkpi_irq_res *
@@ -185,7 +323,7 @@ lkpi_irq_res_acquire(struct device *dev, int rid, unsigned int irq __unused,
 	struct resource *res;
 	unsigned int resflags;
 	int error;
-	bool shared;
+	bool enqueue, shared;
 
 	shared = (flags & IRQF_SHARED) != 0;
 	new_ires = kzalloc(sizeof(*new_ires), GFP_KERNEL);
@@ -224,13 +362,22 @@ lkpi_irq_res_acquire(struct device *dev, int rid, unsigned int irq __unused,
 		kfree(new_ires);
 		return (found);
 	}
+
+	/*
+	 * Link irqe onto new_ires->handlers and hold disable_depth = 1 across
+	 * bus_setup_intr() so an early interrupt simply latches
+	 * new_ires->pending = true until new_ires->setting_up is cleared and
+	 * irqe is visible on dev->irqents.
+	 */
 	INIT_LIST_HEAD(&new_ires->handlers);
 	new_ires->dev = dev;
 	new_ires->rid = rid;
 	new_ires->refcnt = 1;
+	new_ires->disable_depth = 1;
 	new_ires->shared = shared;
 	new_ires->setting_up = true;
 	mtx_init(&new_ires->lock, "lkpi_ires", NULL, MTX_DEF);
+	TASK_INIT(&new_ires->resend_task, 0, lkpi_irq_resend_cb, new_ires);
 	irqe->ires = new_ires;
 	list_add_tail(&irqe->res_links, &new_ires->handlers);
 	list_add(&new_ires->links, &lkpi_irq_res_list);
@@ -248,10 +395,18 @@ lkpi_irq_res_acquire(struct device *dev, int rid, unsigned int irq __unused,
 	if (error != 0)
 		goto fail;
 
+	enqueue = false;
 	mtx_lock(&lkpi_irq_list_lock);
 	list_add(&irqe->links, &dev->irqents);
 	new_ires->setting_up = false;
 	wakeup(new_ires);
+	mtx_lock(&new_ires->lock);
+	KASSERT(new_ires->disable_depth > 0,
+	    ("lkpi_irq_res_acquire: disable_depth underflow"));
+	enqueue = lkpi_ires_enable_locked(new_ires);
+	mtx_unlock(&new_ires->lock);
+	if (enqueue)
+		taskqueue_enqueue(lkpi_irq_tq, &new_ires->resend_task);
 	mtx_unlock(&lkpi_irq_list_lock);
 
 	return (new_ires);
@@ -295,6 +450,9 @@ lkpi_irq_res_release(struct device *dev, struct lkpi_irq_res *ires)
 	if (release_bus) {
 		if (ires->tag != NULL)
 			bus_teardown_intr(dev->bsddev, ires->res, ires->tag);
+		if (lkpi_irq_tq != NULL)
+			taskqueue_drain(lkpi_irq_tq, &ires->resend_task);
+		ires->intx_masked = false;
 		bus_release_resource(dev->bsddev, SYS_RES_IRQ, ires->rid,
 		    ires->res);
 		mtx_destroy(&ires->lock);
@@ -395,17 +553,50 @@ lkpi_enable_irq(unsigned int irq)
 	struct lkpi_irq_res *ires;
 	struct device *dev;
 	int rid;
-	bool found;
+	bool enqueue, found;
 
 	dev = lkpi_pci_find_irq_dev(irq);
 	if (dev == NULL)
 		return (-EINVAL);
 	rid = lkpi_irq_rid(dev, irq);
+	enqueue = false;
+	found = false;
+
 	mtx_lock(&lkpi_irq_list_lock);
 	ires = lkpi_irq_res_find_locked(dev, rid);
-	found = (ires != NULL);
+	if (ires != NULL) {
+		found = true;
+		mtx_lock(&ires->lock);
+		enqueue = lkpi_ires_enable_locked(ires);
+		mtx_unlock(&ires->lock);
+		if (enqueue)
+			taskqueue_enqueue(lkpi_irq_tq, &ires->resend_task);
+	}
 	mtx_unlock(&lkpi_irq_list_lock);
+
 	return (found ? 0 : -EINVAL);
+}
+
+void
+lkpi_disable_irq_nosync(unsigned int irq)
+{
+	struct lkpi_irq_res *ires;
+	struct device *dev;
+	int rid;
+
+	dev = lkpi_pci_find_irq_dev(irq);
+	if (dev == NULL)
+		return;
+	rid = lkpi_irq_rid(dev, irq);
+
+	mtx_lock(&lkpi_irq_list_lock);
+	ires = lkpi_irq_res_find_locked(dev, rid);
+	if (ires != NULL) {
+		mtx_lock(&ires->lock);
+		ires->disable_depth++;
+		mtx_unlock(&ires->lock);
+	}
+	mtx_unlock(&lkpi_irq_list_lock);
 }
 
 static struct lkpi_irq_res *
@@ -446,10 +637,20 @@ lkpi_synchronize_irq(unsigned int irq)
 	struct lkpi_irq_res *ires;
 
 	_intr_drain(irq);
+	/*
+	 * lkpi_irq_tq is single-threaded, so if we are already running on it,
+	 * no other resend_task can execute concurrently and draining would
+	 * self-deadlock.
+	 */
+	if (lkpi_irq_tq != NULL && taskqueue_member(lkpi_irq_tq, curthread))
+		return;
+
 	ires = lkpi_irq_res_get_sync(irq);
 	if (ires == NULL)
 		return;
 
+	if (lkpi_irq_tq != NULL)
+		taskqueue_drain(lkpi_irq_tq, &ires->resend_task);
 	mtx_lock(&ires->lock);
 	while (ires->running)
 		msleep(ires, &ires->lock, 0, "lkpisync", 0);
@@ -461,6 +662,7 @@ lkpi_synchronize_irq(unsigned int irq)
 void
 lkpi_disable_irq(unsigned int irq)
 {
+	lkpi_disable_irq_nosync(irq);
 	lkpi_synchronize_irq(irq);
 }
 
