@@ -739,6 +739,73 @@ mhi_er_irq_handler(int irq __unused, void *data)
 	return (IRQ_HANDLED);
 }
 
+static int
+mhi_send_cmd(struct lkpi_mhi_priv *priv, uint32_t chid, uint32_t cmd_type)
+{
+	struct mhi_ring_element *cre;
+	dma_addr_t cmd_dma;
+	uint64_t wp;
+	unsigned long timeout;
+	uint32_t idx, next_idx, status;
+	int ret;
+
+	sx_xlock(&priv->cmd_lock);
+	mtx_lock(&priv->cmd_stat_lock);
+	if (!priv->active) {
+		mtx_unlock(&priv->cmd_stat_lock);
+		sx_xunlock(&priv->cmd_lock);
+		return (-ENODEV);
+	}
+	idx = priv->cmd_ring.wp_idx;
+	next_idx = (idx + 1) % priv->cmd_ring.nelem;
+	if (next_idx == priv->cmd_ring.rp_idx) {
+		mtx_unlock(&priv->cmd_stat_lock);
+		sx_xunlock(&priv->cmd_lock);
+		return (-ENOSPC);
+	}
+	cmd_dma = priv->cmd_ring.dma_base + idx * sizeof(*cre);
+	reinit_completion(&priv->cmd_comp);
+	priv->cmd_pending_dma = cmd_dma;
+	priv->cmd_status = 0;
+	priv->cmd_waiting = true;
+	mtx_unlock(&priv->cmd_stat_lock);
+
+	cre = &priv->cmd_ring.base[idx];
+	cre->ptr = 0;
+	cre->dword[0] = 0;
+	cre->dword[1] = htole32((chid << 24) | (cmd_type << 16));
+
+	priv->cmd_ring.wp_idx = next_idx;
+	wp = (uint64_t)priv->cmd_ring.dma_base +
+	    (uint64_t)next_idx * sizeof(*cre);
+	dma_wmb();
+	priv->cmd_ctxt->wp = htole64(wp);
+	mhi_wake_get(priv);
+	mhi_write_db(priv->mhi_ctrl, priv->cmd_ring.db_off, wp);
+	mhi_wake_put(priv);
+
+	timeout = msecs_to_jiffies(priv->mhi_ctrl->timeout_ms != 0 ?
+	    priv->mhi_ctrl->timeout_ms : 5000);
+	ret = wait_for_completion_timeout(&priv->cmd_comp, timeout);
+	mtx_lock(&priv->cmd_stat_lock);
+	priv->cmd_waiting = false;
+	status = priv->cmd_status;
+	mtx_unlock(&priv->cmd_stat_lock);
+	sx_xunlock(&priv->cmd_lock);
+
+	if (ret == 0) {
+		printf("linuxkpi_mhi: cmd %u ch %u timed out\n",
+		    cmd_type, chid);
+		return (-ETIMEDOUT);
+	}
+	if (status != MHI_EV_CC_SUCCESS) {
+		printf("linuxkpi_mhi: cmd %u ch %u failed cc=%u\n",
+		    cmd_type, chid, status);
+		return (-EIO);
+	}
+	return (0);
+}
+
 struct mhi_controller *
 linuxkpi_mhi_alloc_controller(void)
 {
@@ -790,4 +857,61 @@ linuxkpi_mhi_unregister_controller(struct mhi_controller *mhi_ctrl)
 {
 
 	pr_debug("%s: TODO\n", __func__);
+}
+void
+linuxkpi_mhi_ipcr_register(const struct lkpi_mhi_ipcr_ops *ops)
+{
+	smp_store_release(&lkpi_mhi_ipcr_ops, ops);
+}
+
+int
+linuxkpi_mhi_ipcr_send(struct mhi_controller *mhi_ctrl, const void *data,
+    size_t len)
+{
+	struct lkpi_mhi_priv *priv;
+	struct lkpi_mhi_chan *ch;
+	struct mhi_ring_element *tre;
+	uint32_t idx, next_idx;
+	uint64_t wp;
+
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return (-ENODEV);
+	priv = mhi_ctrl->lkpi_priv;
+	ch = priv->ipcr_tx;
+	if (ch == NULL)
+		return (-ENODEV);
+	if (len == 0 || len > ch->buf_len)
+		return (-EMSGSIZE);
+
+	mtx_lock(&ch->lock);
+	if (!ch->started) {
+		mtx_unlock(&ch->lock);
+		return (-ENODEV);
+	}
+	idx = ch->ring.wp_idx;
+	next_idx = (idx + 1) % ch->ring.nelem;
+	if (next_idx == ch->ring.rp_idx) {
+		mtx_unlock(&ch->lock);
+		return (-ENOSPC);
+	}
+
+	memcpy(ch->bufs[idx].vaddr, data, len);
+	dma_wmb();
+
+	tre = &ch->ring.base[idx];
+	tre->ptr = htole64((uint64_t)ch->bufs[idx].dma_addr);
+	tre->dword[0] = htole32((uint32_t)(len & 0xffffu));
+	tre->dword[1] = htole32((MHI_PKT_TYPE_TRANSFER << 16) |
+	    MHI_TRE_DATA_IEOT);
+
+	ch->ring.wp_idx = next_idx;
+	wp = (uint64_t)ch->ring.dma_base + (uint64_t)next_idx * sizeof(*tre);
+	dma_wmb();
+	priv->chan_ctxt[ch->num].wp = htole64(wp);
+	mhi_wake_get(priv);
+	mhi_write_db(mhi_ctrl, ch->ring.db_off, wp);
+	mhi_wake_put(priv);
+	mtx_unlock(&ch->lock);
+
+	return (0);
 }
