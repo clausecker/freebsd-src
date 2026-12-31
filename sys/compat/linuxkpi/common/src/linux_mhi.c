@@ -2029,6 +2029,159 @@ linuxkpi_mhi_unprepare_after_power_down(struct mhi_controller *mhi_ctrl)
 	}
 }
 
+static int
+mhi_poll_wake(struct lkpi_mhi_priv *priv)
+{
+	uint32_t state, status;
+
+	if (!priv->active)
+		return (-ENODEV);
+	status = mhi_read_reg(priv->mhi_ctrl, MHISTATUS);
+	if (status == 0xffffffffu)
+		return (-ENODEV);
+	state = (status & MHISTATUS_MHISTATE_MASK) >> MHISTATUS_MHISTATE_SHIFT;
+	if (state == MHI_STATE_M0 || state == MHI_STATE_M1)
+		return (1);
+	return (0);
+}
+
+/*
+ * Runtime PM and M3 suspend/resume hooks (used for PCIe BAR wakeup from M2
+ * low-power state and WoWLAN suspend where MHI remains powered across sleep).
+ */
+int
+linuxkpi_mhi_device_get_sync(struct mhi_device *mhi_dev)
+{
+	struct mhi_controller *mhi_ctrl;
+	struct lkpi_mhi_priv *priv;
+	int poll_rc, ret;
+
+	if (mhi_dev == NULL || mhi_dev->mhi_cntrl == NULL)
+		return (-ENODEV);
+	mhi_ctrl = mhi_dev->mhi_cntrl;
+	priv = mhi_ctrl->lkpi_priv;
+	if (priv == NULL || !priv->powered_up || !priv->active)
+		return (-ENODEV);
+
+	/*
+	 * Fast path: if wake is already asserted the device is kept in M0.
+	 * Otherwise poll atomically (callers may hold driver spinlocks) with
+	 * a bounded timeout and abort immediately if the PCIe link is lost.
+	 */
+	if (mhi_wake_get(priv))
+		return (0);
+
+	ret = read_poll_timeout_atomic(mhi_poll_wake, poll_rc, poll_rc != 0,
+	    50, 50 * USEC_PER_MSEC, false, priv);
+	if (poll_rc < 0) {
+		mhi_wake_put(priv);
+		return (poll_rc);
+	}
+	if (ret != 0) {
+		mhi_wake_put(priv);
+		return (ret);
+	}
+	return (0);
+}
+
+void
+linuxkpi_mhi_device_put(struct mhi_device *mhi_dev)
+{
+	struct lkpi_mhi_priv *priv;
+
+	if (mhi_dev == NULL || mhi_dev->mhi_cntrl == NULL)
+		return;
+	priv = mhi_dev->mhi_cntrl->lkpi_priv;
+	if (priv == NULL)
+		return;
+	mhi_wake_put(priv);
+}
+
+int
+linuxkpi_mhi_pm_suspend(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_mhi_priv *priv;
+	uint32_t timeout_ms;
+	int ret;
+
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return (-EINVAL);
+	priv = mhi_ctrl->lkpi_priv;
+	if (!priv->powered_up || !priv->active)
+		return (-EINVAL);
+
+	mtx_lock(&priv->wake_lock);
+	mhi_wake_set_db_locked(priv, true, true);
+	mtx_unlock(&priv->wake_lock);
+
+	mhi_set_state(mhi_ctrl, MHI_STATE_M3);
+	timeout_ms = mhi_ctrl->timeout_ms != 0 ? mhi_ctrl->timeout_ms : 2000;
+	ret = mhi_wait_state(priv, MHI_STATE_M3, timeout_ms);
+	if (ret == 0) {
+		mtx_lock(&priv->wake_lock);
+		mhi_wake_set_db_locked(priv, false, true);
+		mtx_unlock(&priv->wake_lock);
+	}
+	return (ret);
+}
+
+int
+linuxkpi_mhi_pm_resume(struct mhi_controller *mhi_ctrl, bool force)
+{
+	struct lkpi_mhi_priv *priv;
+	struct lkpi_mhi_chan *ch;
+	uint64_t wp;
+	uint32_t state, timeout_ms;
+	int i, ret;
+
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return (-EINVAL);
+	priv = mhi_ctrl->lkpi_priv;
+	if (!priv->powered_up || !priv->active)
+		return (-EINVAL);
+
+	if (mhi_read_reg(mhi_ctrl, MHISTATUS) == 0xffffffffu)
+		return (-EIO);
+	state = mhi_get_state(priv);
+	if (!force && state != MHI_STATE_M3 && state != MHI_STATE_M0 &&
+	    state != MHI_STATE_M1 && state != MHI_STATE_M2)
+		return (-EINVAL);
+
+	mtx_lock(&priv->wake_lock);
+	mhi_wake_set_db_locked(priv, true, true);
+	mtx_unlock(&priv->wake_lock);
+	if (mhi_get_state(priv) != MHI_STATE_M0) {
+		mhi_set_state(mhi_ctrl, MHI_STATE_M0);
+		timeout_ms = mhi_ctrl->timeout_ms != 0 ?
+		    mhi_ctrl->timeout_ms : 2000;
+		ret = mhi_wait_state(priv, MHI_STATE_M0, timeout_ms);
+		if (ret != 0)
+			return (ret);
+	}
+
+	/*
+	 * Re-ring doorbells for software event rings and started non-empty
+	 * channels whose doorbell writes may have been lost while the device
+	 * was in M3/D3, matching Linux's mhi_pm_m0_transition().
+	 */
+	for (i = 0; i < priv->num_ers; i++) {
+		if (!priv->ers[i].hw_ev)
+			mhi_ring_er_db(priv, &priv->ers[i]);
+	}
+	for (i = 0; i < priv->num_chans; i++) {
+		ch = &priv->chans[i];
+		mtx_lock(&ch->lock);
+		if (ch->started && ch->ring.rp_idx != ch->ring.wp_idx) {
+			wp = ch->ring.dma_base +
+			    (uint64_t)ch->ring.wp_idx *
+			    sizeof(struct mhi_ring_element);
+			mhi_write_db(mhi_ctrl, ch->ring.db_off, wp);
+		}
+		mtx_unlock(&ch->lock);
+	}
+	return (0);
+}
+
 void
 linuxkpi_mhi_ipcr_register(const struct lkpi_mhi_ipcr_ops *ops)
 {
