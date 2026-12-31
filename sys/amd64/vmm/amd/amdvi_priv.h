@@ -32,6 +32,9 @@
 #ifndef _AMDVI_PRIV_H_
 #define _AMDVI_PRIV_H_
 
+#include <sys/lock.h>
+#include <sys/mutex.h>
+
 #include <contrib/dev/acpica/include/acpi.h>
 
 #define	BIT(n)			(1ULL << (n))
@@ -459,9 +462,11 @@ struct amdvi_softc {
 	enum IvrsType   ivhd_type;	/* IOMMU IVHD type. */
 	bool		iotlb;		/* IOTLB supported by IOMMU */
 	bool		irte_x2apic;	/* Use 128-bit x2APIC IRTEs */
+	struct mtx	cmd_lock;	/* Protects command ring and cmp_data. */
 	struct amdvi_cmd *cmd;		/* Command descriptor area. */
 	int 		cmd_max;	/* Max number of commands. */
 	uint64_t	cmp_data;	/* Command completion write back. */
+	uint64_t	cmp_seq;	/* Completion wait sequence number. */
 	struct amdvi_event *event;	/* Event descriptor area. */
 	int		event_max;	/* Max number of events. */
 	/* ACPI various flags. */

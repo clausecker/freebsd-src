@@ -33,6 +33,7 @@
 #include <sys/lock.h>
 #include <sys/module.h>
 #include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/pcpu.h>
 #include <sys/queue.h>
 #include <sys/rman.h>
@@ -277,6 +278,7 @@ amdvi_get_cmd_tail(struct amdvi_softc *softc)
 
 	KASSERT(softc, ("softc is NULL"));
 	KASSERT(softc->cmd != NULL, ("cmd is NULL"));
+	mtx_assert(&softc->cmd_lock, MA_OWNED);
 
 	ctrl = softc->ctrl;
 	KASSERT(ctrl != NULL, ("ctrl is NULL"));
@@ -299,6 +301,7 @@ amdvi_update_cmd_tail(struct amdvi_softc *softc)
 
 	size = sizeof(struct amdvi_cmd);
 	KASSERT(softc->cmd != NULL, ("cmd is NULL"));
+	mtx_assert(&softc->cmd_lock, MA_OWNED);
 
 	ctrl = softc->ctrl;
 	KASSERT(ctrl != NULL, ("ctrl is NULL"));
@@ -450,19 +453,23 @@ amdvi_cmp_wait(struct amdvi_softc *softc)
 #ifdef AMDVI_DEBUG_CMD
 	struct amdvi_ctrl *ctrl = softc->ctrl;
 #endif
-	const uint64_t VERIFY = 0xA5A5;
 	volatile uint64_t *read;
+	uint64_t seq;
 	int i;
 	bool status;
 
+	mtx_assert(&softc->cmd_lock, MA_OWNED);
+	if (++softc->cmp_seq == 0)
+		softc->cmp_seq = 1;
+	seq = softc->cmp_seq;
 	read = &softc->cmp_data;
 	*read = 0;
-	amdvi_cmd_cmp(softc, VERIFY);
+	amdvi_cmd_cmp(softc, seq);
 	/* Wait for h/w to update completion data. */
-	for (i = 0; i < 100 && (*read != VERIFY); i++) {
+	for (i = 0; i < 100 && (*read != seq); i++) {
 		DELAY(1000);		/* 1 ms */
 	}
-	status = (VERIFY == softc->cmp_data) ? true : false;
+	status = (*read == seq);
 
 #ifdef AMDVI_DEBUG_CMD
 	if (status)
@@ -480,6 +487,7 @@ amdvi_wait(struct amdvi_softc *softc)
 	int i;
 
 	KASSERT(softc, ("softc is NULL"));
+	mtx_assert(&softc->cmd_lock, MA_OWNED);
 
 	ctrl = softc->ctrl;
 	KASSERT(ctrl != NULL, ("ctrl is NULL"));
@@ -964,6 +972,7 @@ amdvi_setup_hw(struct amdvi_softc *softc)
 		softc->cmd = NULL;
 		return (status);
 	}
+	mtx_init(&softc->cmd_lock, "amdvi_cmd", NULL, MTX_DEF);
 	amdvi_add_sysctl(softc);
 	return (0);
 }
@@ -989,6 +998,8 @@ amdvi_teardown_hw(struct amdvi_softc *softc)
 		free(softc->event, M_AMDVI);
 		softc->event = NULL;
 	}
+
+	mtx_destroy(&softc->cmd_lock);
 
 	if (amdvi_dte_refs > 0 && --amdvi_dte_refs == 0) {
 		struct amdvi_intmap *im, *tmp;
@@ -1056,10 +1067,12 @@ amdvi_do_inv_domain(uint16_t domain_id, bool create)
 	for (i = 0; i < ivhd_count; i++) {
 		softc = device_get_softc(ivhd_devs[i]);
 		KASSERT(softc, ("softc is NULL"));
-		if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
-			continue;
-		amdvi_inv_domain(softc, domain_id);
-		amdvi_wait(softc);
+		mtx_lock(&softc->cmd_lock);
+		if ((softc->ctrl->control & AMDVI_CTRL_EN) != 0) {
+			amdvi_inv_domain(softc, domain_id);
+			amdvi_wait(softc);
+		}
+		mtx_unlock(&softc->cmd_lock);
 	}
 }
 
@@ -1417,17 +1430,19 @@ amdvi_inv_intmap(struct amdvi_softc *softc, uint16_t devid)
 	bool has_alias = false;
 
 	KASSERT(softc != NULL, ("softc is NULL"));
-	if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
-		return;
-
 	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
-	amdvi_cmd_inv_dte(softc, devid);
-	amdvi_cmd_inv_intr_map(softc, devid);
-	if (has_alias && alias_id != devid) {
-		amdvi_cmd_inv_dte(softc, alias_id);
-		amdvi_cmd_inv_intr_map(softc, alias_id);
+
+	mtx_lock(&softc->cmd_lock);
+	if ((softc->ctrl->control & AMDVI_CTRL_EN) != 0) {
+		amdvi_cmd_inv_dte(softc, devid);
+		amdvi_cmd_inv_intr_map(softc, devid);
+		if (has_alias && alias_id != devid) {
+			amdvi_cmd_inv_dte(softc, alias_id);
+			amdvi_cmd_inv_intr_map(softc, alias_id);
+		}
+		amdvi_wait(softc);
 	}
-	amdvi_wait(softc);
+	mtx_unlock(&softc->cmd_lock);
 }
 
 static int
@@ -1663,19 +1678,22 @@ amdvi_inv_device(struct amdvi_softc *softc, uint16_t devid)
 {
 	uint16_t alias_id = 0;
 	uint8_t cfg_data = 0;
-	bool has_alias = false;
+	bool has_alias = false, iotlb;
 
 	KASSERT(softc, ("softc is NULL"));
-	if ((softc->ctrl->control & AMDVI_CTRL_EN) == 0)
-		return;
-
 	amdvi_lookup_dev_cfg(softc, devid, &cfg_data, &has_alias, &alias_id);
-	amdvi_cmd_inv_dte(softc, devid);
-	if (has_alias && alias_id != devid)
-		amdvi_cmd_inv_dte(softc, alias_id);
-	if (amdvi_dev_support_iotlb(softc, devid))
-		amdvi_cmd_inv_iotlb(softc, devid);
-	amdvi_wait(softc);
+	iotlb = amdvi_dev_support_iotlb(softc, devid);
+
+	mtx_lock(&softc->cmd_lock);
+	if ((softc->ctrl->control & AMDVI_CTRL_EN) != 0) {
+		amdvi_cmd_inv_dte(softc, devid);
+		if (has_alias && alias_id != devid)
+			amdvi_cmd_inv_dte(softc, alias_id);
+		if (iotlb)
+			amdvi_cmd_inv_iotlb(softc, devid);
+		amdvi_wait(softc);
+	}
+	mtx_unlock(&softc->cmd_lock);
 }
 
 static int
@@ -1798,6 +1816,7 @@ amdvi_enable(void)
 		if (softc->ivhd_flag & IVHD_FLAG_ISOC)
 			val |= AMDVI_CTRL_ISOC;
 
+		mtx_lock(&softc->cmd_lock);
 		atomic_thread_fence_rel();
 		ctrl->control = val;
 
@@ -1808,6 +1827,7 @@ amdvi_enable(void)
 				amdvi_inv_domain(softc, dom->id);
 		}
 		amdvi_wait(softc);
+		mtx_unlock(&softc->cmd_lock);
 	}
 }
 
@@ -1824,9 +1844,11 @@ amdvi_disable(void)
 		ctrl = softc->ctrl;
 		KASSERT(ctrl, ("ctrl is NULL\n"));
 
+		mtx_lock(&softc->cmd_lock);
 		ctrl->control &= ~(AMDVI_CTRL_EN | AMDVI_CTRL_CMD |
 		    AMDVI_CTRL_ELOG | AMDVI_CTRL_ELOGINT |
 		    AMDVI_CTRL_GAE | AMDVI_CTRL_XTEN);
+		mtx_unlock(&softc->cmd_lock);
 	}
 }
 
