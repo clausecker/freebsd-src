@@ -18,6 +18,7 @@
 #endif
 #if defined(__FreeBSD__)
 #include <linux/delay.h>
+#include <linux/of.h>
 #endif
 
 #include "core.h"
