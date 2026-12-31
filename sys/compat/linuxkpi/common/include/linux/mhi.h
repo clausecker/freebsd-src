@@ -32,9 +32,15 @@
 
 /* Modem Host Interface (MHI) */
 
-/* XXX FIXME */
-#define	MHI_DB_BRST_DISABLE	0
-#define	MHI_ER_CTRL		0
+enum mhi_db_brst_mode {
+	MHI_DB_BRST_DISABLE	= 2,
+	MHI_DB_BRST_ENABLE	= 3,
+};
+
+enum mhi_er_data_type {
+	MHI_ER_DATA		= 0,
+	MHI_ER_CTRL		= 1,
+};
 
 enum mhi_callback {
 	MHI_CB_SYS_ERROR,
@@ -57,7 +63,10 @@ struct mhi_event_config {
 	int	client_managed, data_type, hardware_event, irq, irq_moderation_ms, mode, num_elements, offload_channel, priority;
 };
 
+struct mhi_controller;
+
 struct mhi_device {
+	struct mhi_controller	*mhi_cntrl;
 };
 
 struct mhi_controller_config {
@@ -95,6 +104,9 @@ struct mhi_controller {
 	void				(*status_cb)(struct mhi_controller *, enum mhi_callback);
 	int				(*read_reg)(struct mhi_controller *, void __iomem *, uint32_t *);
 	void				(*write_reg)(struct mhi_controller *, void __iomem *, uint32_t);
+
+	/* LinuxKPI internal state */
+	void				*lkpi_priv;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -104,14 +116,29 @@ void linuxkpi_mhi_free_controller(struct mhi_controller *);
 int linuxkpi_mhi_register_controller(struct mhi_controller *,
     const struct mhi_controller_config *);
 void linuxkpi_mhi_unregister_controller(struct mhi_controller *);
+int linuxkpi_mhi_prepare_for_power_up(struct mhi_controller *);
+int linuxkpi_mhi_sync_power_up(struct mhi_controller *);
+void linuxkpi_mhi_power_down(struct mhi_controller *, bool);
+void linuxkpi_mhi_unprepare_after_power_down(struct mhi_controller *);
+int linuxkpi_mhi_device_get_sync(struct mhi_device *);
+void linuxkpi_mhi_device_put(struct mhi_device *);
+int linuxkpi_mhi_pm_suspend(struct mhi_controller *);
+int linuxkpi_mhi_pm_resume(struct mhi_controller *, bool);
+
+/* Internal QRTR-over-MHI transport hooks */
+struct lkpi_mhi_ipcr_ops {
+	void	(*on_ready)(struct mhi_controller *);
+	void	(*on_down)(struct mhi_controller *);
+	void	(*on_rx)(struct mhi_controller *, const void *, size_t);
+};
+int linuxkpi_mhi_ipcr_send(struct mhi_controller *, const void *, size_t);
+void linuxkpi_mhi_ipcr_register(const struct lkpi_mhi_ipcr_ops *);
 
 /* -------------------------------------------------------------------------- */
 
 static inline struct mhi_controller *
 mhi_alloc_controller(void)
 {
-
-	/* Keep allocations internal to our implementation. */
 	return (linuxkpi_mhi_alloc_controller());
 }
 
@@ -137,86 +164,83 @@ mhi_unregister_controller(struct mhi_controller *mhi_ctrl)
 	linuxkpi_mhi_unregister_controller(mhi_ctrl);
 }
 
-/* -------------------------------------------------------------------------- */
-
-static __inline int
+static inline int
 mhi_device_get_sync(struct mhi_device *mhi_dev)
 {
-	/* XXX TODO */
-	return (-1);
+	return (linuxkpi_mhi_device_get_sync(mhi_dev));
 }
 
-static __inline void
+static inline void
 mhi_device_put(struct mhi_device *mhi_dev)
 {
-	/* XXX TODO */
+	linuxkpi_mhi_device_put(mhi_dev);
 }
 
-/* -------------------------------------------------------------------------- */
-
-static __inline int
+static inline int
 mhi_prepare_for_power_up(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_prepare_for_power_up(mhi_ctrl));
 }
 
-static __inline int
+static inline int
 mhi_sync_power_up(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_sync_power_up(mhi_ctrl));
 }
 
-static __inline int
+static inline int
 mhi_async_power_up(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_sync_power_up(mhi_ctrl));
 }
 
-static __inline void
-mhi_power_down(struct mhi_controller *mhi_ctrl, bool x)
+static inline void
+mhi_power_down(struct mhi_controller *mhi_ctrl, bool graceful)
 {
-	/* XXX TODO */
+	linuxkpi_mhi_power_down(mhi_ctrl, graceful);
 }
 
-static __inline void
+static inline void
+mhi_power_down_keep_dev(struct mhi_controller *mhi_ctrl, bool graceful)
+{
+	linuxkpi_mhi_power_down(mhi_ctrl, graceful);
+}
+
+static inline void
 mhi_unprepare_after_power_down(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
+	linuxkpi_mhi_unprepare_after_power_down(mhi_ctrl);
 }
 
-/* -------------------------------------------------------------------------- */
+static inline int
+mhi_download_rddm_image(struct mhi_controller *mhi_ctrl __unused,
+    bool in_panic __unused)
+{
+	return (-EOPNOTSUPP);
+}
 
-static __inline int
+static inline int
 mhi_pm_suspend(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_pm_suspend(mhi_ctrl));
 }
 
-static __inline int
+static inline int
 mhi_pm_resume(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_pm_resume(mhi_ctrl, false));
 }
 
-static __inline int
+static inline int
 mhi_pm_resume_force(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_pm_resume(mhi_ctrl, true));
 }
 
-/* -------------------------------------------------------------------------- */
-
-static __inline int
-mhi_force_rddm_mode(struct mhi_controller *mhi_ctrl)
+static inline int
+mhi_force_rddm_mode(struct mhi_controller *mhi_ctrl __unused)
 {
-	/* XXX TODO */
-	return (0);
+	return (-EOPNOTSUPP);
 }
 
 #endif	/* _LINUXKPI_LINUX_MHI_H */
