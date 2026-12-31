@@ -40,6 +40,7 @@
 #include <linux/device.h>
 #include <linux/netdevice.h>
 #include <linux/random.h>
+#include <linux/rcupdate.h>
 #include <linux/skbuff.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
@@ -735,6 +736,7 @@ struct ieee80211_reg_rule {
 
 struct linuxkpi_ieee80211_regdomain {
 	/* TODO FIXME */
+	struct rcu_head				rcu_head;
 	uint8_t					alpha2[2];
 	int	dfs_region;
 	int					n_reg_rules;
@@ -1158,6 +1160,7 @@ enum wiphy_flags {
 	WIPHY_FLAG_4ADDR_STATION		= BIT(15),
 	WIPHY_FLAG_SUPPORTS_MLO			= BIT(16),
 	WIPHY_FLAG_DISABLE_WEXT			= BIT(17),
+	WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER	= BIT(18),
 };
 
 struct wiphy_work;
@@ -1323,7 +1326,7 @@ void linuxkpi_wiphy_delayed_work_flush(struct wiphy *,
 int linuxkpi_regulatory_set_wiphy_regd(struct wiphy *wiphy,
     const struct linuxkpi_ieee80211_regdomain *regd);
 int linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy,
-    struct linuxkpi_ieee80211_regdomain *regd);
+    const struct linuxkpi_ieee80211_regdomain *regd);
 uint32_t linuxkpi_cfg80211_calculate_bitrate(struct rate_info *);
 uint32_t linuxkpi_ieee80211_channel_to_frequency(uint32_t, enum nl80211_band);
 uint32_t linuxkpi_ieee80211_frequency_to_channel(uint32_t, uint32_t);
@@ -1772,7 +1775,7 @@ regulatory_hint(struct wiphy *wiphy, const uint8_t *alpha2)
 
 	regd->alpha2[0] = alpha2[0];
 	regd->alpha2[1] = alpha2[1];
-	wiphy->regd = regd;
+	rcu_assign_pointer(wiphy->regd, regd);
 
 	IMPROVE("are there flags who is managing? update net8011?");
 

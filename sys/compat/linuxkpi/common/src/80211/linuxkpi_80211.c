@@ -8113,61 +8113,128 @@ lkpi_regd_apply_chan(struct linuxkpi_ieee80211_channel *ch,
 	}
 }
 
-/*
- * The caller keeps ownership of regd and usually frees it right after the
- * call, so wiphy->regd has to be a copy.
- */
 int
-linuxkpi_regulatory_set_wiphy_regd(struct wiphy *wiphy,
+linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy,
     const struct linuxkpi_ieee80211_regdomain *regd)
 {
-	const struct linuxkpi_ieee80211_regdomain *old;
+	struct regulatory_request req;
 	struct linuxkpi_ieee80211_regdomain *copy;
+	const struct linuxkpi_ieee80211_regdomain *old;
+	struct ieee80211_supported_band *sband;
+	const struct ieee80211_reg_rule *rule;
+	struct ieee80211_channel *new_chans;
+	struct lkpi_wiphy *lwiphy;
+	struct lkpi_hw *lhw;
+	struct ieee80211com *ic;
+	struct ieee80211_regdomain *rd;
+	enum nl80211_band band;
+	int i, new_nchans;
+	bool has_enabled_chan, ic_attached;
 
-	if (regd == NULL)
+	if (wiphy == NULL || regd == NULL || regd->n_reg_rules < 0 ||
+	    regd->n_reg_rules > NL80211_MAX_SUPP_REG_RULES)
 		return (-EINVAL);
-
-	/* XXX-BZ wild guessing here based on brcmfmac. */
 	if ((wiphy->regulatory_flags & REGULATORY_WIPHY_SELF_MANAGED) == 0)
 		return (-EPERM);
+
+	lwiphy = WIPHY_TO_LWIPHY(wiphy);
+	lhw = wiphy_priv(wiphy);
+	ic = (lhw != NULL) ? lhw->ic : NULL;
 
 	copy = lkpi_get_linuxkpi_ieee80211_regdomain(regd->n_reg_rules);
 	if (copy == NULL)
 		return (-ENOMEM);
-	memcpy(copy, regd, sizeof(*regd) +
-	    regd->n_reg_rules * sizeof(regd->reg_rules[0]));
+	memcpy(copy, regd, struct_size(copy, reg_rules, regd->n_reg_rules));
+	memset(&copy->rcu_head, 0, sizeof(copy->rcu_head));
 
-	old = xchg(&wiphy->regd, copy);
-	if (old != NULL) {
-		synchronize_rcu();
-		kfree(old);
+	new_chans = NULL;
+	if (ic != NULL)
+		new_chans = malloc(sizeof(ic->ic_channels), M_LKPI80211,
+		    M_WAITOK | M_ZERO);
+
+	ic_attached = (ic != NULL && mtx_initialized(IEEE80211_LOCK_OBJ(ic)));
+	if (ic_attached)
+		IEEE80211_UNLOCK_ASSERT(ic);
+
+	old = NULL;
+	has_enabled_chan = false;
+	LKPI_80211_LWIPHY_REGD_LOCK(lwiphy);
+	lkpi_wiphy_save_orig_chans_locked(wiphy);
+	if (regd != wiphy->regd) {
+		old = wiphy->regd;
+		rcu_assign_pointer(wiphy->regd, copy);
+		copy = NULL;
 	}
 
-	/* XXX FIXME, do we have to do anything with reg_notifier? */
+	memset(&req, 0, sizeof(req));
+	req.alpha2[0] = regd->alpha2[0];
+	req.alpha2[1] = regd->alpha2[1];
+	req.initiator = NL80211_REGDOM_SET_BY_DRIVER;
+	req.dfs_region = regd->dfs_region;
+
+	if (ic_attached)
+		IEEE80211_LOCK(ic);
+
+	if (ic != NULL) {
+		rd = &ic->ic_regdomain;
+		if (regd->alpha2[0] != '\0') {
+			rd->isocc[0] = regd->alpha2[0];
+			rd->isocc[1] = regd->alpha2[1];
+		}
+	}
+
+	for (band = 0; band < NUM_NL80211_BANDS; band++) {
+		sband = wiphy->bands[band];
+		if (sband == NULL)
+			continue;
+		for (i = 0; i < sband->n_channels; i++) {
+			rule = lkpi_regd_find_rule(regd,
+			    sband->channels[i].center_freq);
+			lkpi_regd_apply_chan(&sband->channels[i], rule, ic);
+			if ((band == NL80211_BAND_2GHZ ||
+			    band == NL80211_BAND_5GHZ) &&
+			    (sband->channels[i].flags &
+			    IEEE80211_CHAN_DISABLED) == 0)
+				has_enabled_chan = true;
+		}
+	}
+
+	if (ic_attached && ic->ic_nchans > 0 && TAILQ_EMPTY(&ic->ic_vaps) &&
+	    has_enabled_chan && new_chans != NULL) {
+		new_nchans = 0;
+		lkpi_ic_getradiocaps(ic, IEEE80211_CHAN_MAX, &new_nchans,
+		    new_chans);
+		if (new_nchans > 0) {
+			ic->ic_nchans = new_nchans;
+			memcpy(ic->ic_channels, new_chans,
+			    sizeof(ic->ic_channels));
+			ieee80211_chan_init(ic);
+		}
+	}
+
+	if (ic_attached)
+		IEEE80211_UNLOCK(ic);
+	LKPI_80211_LWIPHY_REGD_UNLOCK(lwiphy);
+
+	free(new_chans, M_LKPI80211);
+	if (copy != NULL)
+		kfree(copy);
+	if (old != NULL)
+		kfree_rcu(__DECONST(struct linuxkpi_ieee80211_regdomain *, old),
+		    rcu_head);
+
+	if ((wiphy->flags & WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER) != 0 &&
+	    wiphy->reg_notifier != NULL)
+		wiphy->reg_notifier(wiphy, &req);
+
 	return (0);
 }
 
 int
-linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy,
-    struct linuxkpi_ieee80211_regdomain *regd)
+linuxkpi_regulatory_set_wiphy_regd(struct wiphy *wiphy,
+    const struct linuxkpi_ieee80211_regdomain *regd)
 {
-	struct lkpi_hw *lhw;
-	struct ieee80211com *ic;
-	struct ieee80211_regdomain *rd;
-
-	lhw = wiphy_priv(wiphy);
-	ic = lhw->ic;
-
-	rd = &ic->ic_regdomain;
-	if (rd->isocc[0] == '\0') {
-		rd->isocc[0] = regd->alpha2[0];
-		rd->isocc[1] = regd->alpha2[1];
-	}
-
-	TODO();
-	/* XXX-BZ finish the rest. */
-
-	return (0);
+	return (linuxkpi_regulatory_set_wiphy_regd_sync(wiphy, regd));
 }
 
 void
@@ -8985,13 +9052,18 @@ linuxkpi_wiphy_free(struct wiphy *wiphy)
 		return;
 
 	linuxkpi_wiphy_work_flush(wiphy, NULL);
+	if (wiphy->regd != NULL) {
+		kfree_rcu(__DECONST(struct linuxkpi_ieee80211_regdomain *,
+		    wiphy->regd), rcu_head);
+		wiphy->regd = NULL;
+		rcu_barrier();
+	}
 	mutex_destroy(&wiphy->mtx);
 
 	lwiphy = WIPHY_TO_LWIPHY(wiphy);
 	LKPI_80211_LWIPHY_REGD_LOCK_DESTROY(lwiphy);
 	LKPI_80211_LWIPHY_WORK_LOCK_DESTROY(lwiphy);
 
-	kfree(wiphy->regd);
 	kfree(lwiphy);
 }
 
