@@ -1451,6 +1451,113 @@ mhi_start_ipcr_chans(struct lkpi_mhi_priv *priv)
 	return (0);
 }
 
+int
+linuxkpi_mhi_sync_power_up(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_mhi_priv *priv;
+	uint32_t ee;
+	int i, ret;
+
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return (-EINVAL);
+	priv = mhi_ctrl->lkpi_priv;
+	if (!priv->prepared)
+		return (-EINVAL);
+	if (priv->powered_up || priv->active)
+		return (-EBUSY);
+
+	mhi_free_boot_fw_dma(priv);
+	mhi_rddm_program(priv);
+	priv->last_ee = MHI_EE_PBL;
+	priv->syserr_notified = false;
+	priv->active = true;
+
+	ee = mhi_get_ee(priv);
+	if (bootverbose)
+		printf("linuxkpi_mhi: power up start (ee=%u mhistatus=0x%x "
+		    "bhi=0x%x bhie=0x%x)\n",
+		    ee, mhi_read_reg(mhi_ctrl, MHISTATUS),
+		    priv->bhi_off, priv->bhie_off);
+
+	if (ee != MHI_EE_AMSS && ee != MHI_EE_WFW)
+		ret = mhi_boot_firmware(priv, ee);
+	else
+		ret = mhi_init_mmio(priv);
+	if (ret != 0)
+		goto fail_active;
+
+	priv->last_ee = mhi_get_ee(priv);
+	ret = mhi_start_ipcr_chans(priv);
+	if (ret != 0)
+		goto fail_active;
+	return (0);
+
+fail_active:
+	priv->active = false;
+	mhi_sync_irqs(priv);
+	if (priv->wq != NULL)
+		flush_workqueue(priv->wq);
+	for (i = 0; i < priv->num_chans; i++) {
+		mtx_lock(&priv->chans[i].lock);
+		priv->chans[i].started = false;
+		mtx_unlock(&priv->chans[i].lock);
+	}
+	mhi_free_boot_fw_dma(priv);
+	return (ret);
+}
+
+void
+linuxkpi_mhi_power_down(struct mhi_controller *mhi_ctrl, bool graceful)
+{
+	struct lkpi_mhi_priv *priv;
+	const struct lkpi_mhi_ipcr_ops *ops;
+	int i;
+	bool was_up;
+
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return;
+	priv = mhi_ctrl->lkpi_priv;
+
+	if (!priv->powered_up && !priv->active)
+		return;
+
+	was_up = priv->powered_up;
+	priv->active = false;
+	priv->powered_up = false;
+	for (i = 0; i < priv->num_chans; i++) {
+		mtx_lock(&priv->chans[i].lock);
+		priv->chans[i].started = false;
+		mtx_unlock(&priv->chans[i].lock);
+	}
+	mtx_lock(&priv->cmd_stat_lock);
+	if (priv->cmd_waiting) {
+		priv->cmd_status = 0xff;
+		priv->cmd_waiting = false;
+		complete(&priv->cmd_comp);
+	}
+	mtx_unlock(&priv->cmd_stat_lock);
+	mhi_sync_irqs(priv);
+	if (priv->wq != NULL)
+		flush_workqueue(priv->wq);
+
+	ops = smp_load_acquire(&lkpi_mhi_ipcr_ops);
+	if (was_up && ops != NULL && ops->on_down != NULL)
+		ops->on_down(mhi_ctrl);
+	mtx_lock(&priv->wake_lock);
+	priv->wake_cnt = 0;
+	if (graceful && was_up &&
+	    mhi_read_reg(mhi_ctrl, MHISTATUS) != 0xffffffffu) {
+		mhi_wake_set_db_locked(priv, false, true);
+		mtx_unlock(&priv->wake_lock);
+		mhi_write_reg(mhi_ctrl, MHICTRL, MHICTRL_RESET_MASK);
+		msleep(10);
+	} else {
+		priv->wake_set = false;
+		mtx_unlock(&priv->wake_lock);
+	}
+	mhi_free_boot_fw_dma(priv);
+}
+
 void
 linuxkpi_mhi_ipcr_register(const struct lkpi_mhi_ipcr_ops *ops)
 {
