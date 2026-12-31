@@ -655,3 +655,161 @@ qrtr_rx_del_server(struct mhi_controller *mhi_ctrl, const uint8_t *payload,
 	sx_xunlock(&qrtr_lock);
 }
 
+static void
+qrtr_rx_data(struct mhi_controller *mhi_ctrl, const uint8_t *payload,
+    uint32_t size, uint32_t wire_src_node, uint32_t src_port,
+    uint32_t dst_port, uint32_t confirm_rx)
+{
+	struct lkpi_qmi_rx_item *item;
+	struct lkpi_qmi_priv *priv;
+	uint32_t src_host_nid;
+
+	if (confirm_rx != 0)
+		qrtr_send_resume_tx(mhi_ctrl, QRTR_HOST_NODE, dst_port,
+		    wire_src_node);
+	if (size < sizeof(struct qmi_header))
+		return;
+
+	sx_xlock(&qrtr_lock);
+	if (qrtr_resolve_wire_node_locked(mhi_ctrl, wire_src_node,
+	    &src_host_nid) != 0) {
+		sx_xunlock(&qrtr_lock);
+		return;
+	}
+	list_for_each_entry(priv, &qrtr_handles, list) {
+		if (priv->local_port != dst_port)
+			continue;
+		if (size <= priv->max_msg_len) {
+			item = malloc(sizeof(*item), M_LKPIQMI,
+			    M_WAITOK | M_ZERO);
+			item->data = malloc(size, M_LKPIQMI, M_WAITOK);
+			memcpy(item->data, payload, size);
+			item->len = size;
+			item->sq.sq_family = AF_QIPCRTR;
+			item->sq.sq_node = src_host_nid;
+			item->sq.sq_port = src_port;
+
+			mtx_lock(&priv->lock);
+			if (priv->closing) {
+				mtx_unlock(&priv->lock);
+				free(item->data, M_LKPIQMI);
+				free(item, M_LKPIQMI);
+			} else {
+				list_add_tail(&item->list, &priv->rx_queue);
+				mtx_unlock(&priv->lock);
+				if (qrtr_wq != NULL)
+					queue_work(qrtr_wq, &priv->work);
+			}
+		}
+		break;
+	}
+	sx_xunlock(&qrtr_lock);
+}
+
+static void
+qrtr_mhi_rx_cb(struct mhi_controller *mhi_ctrl, const void *data, size_t len)
+{
+	const struct qrtr_hdr_v1 *hdr;
+	const uint8_t *payload;
+	struct lkpi_qrtr_endpoint *ep;
+	uint32_t confirm_rx, dst_port, size, src_port, type, ver;
+	uint32_t wire_src_node;
+
+	if (len < sizeof(*hdr))
+		return;
+
+	hdr = data;
+	ver = le32toh(hdr->version);
+	type = le32toh(hdr->type);
+	wire_src_node = le32toh(hdr->src_node_id);
+	src_port = le32toh(hdr->src_port_id);
+	confirm_rx = le32toh(hdr->confirm_rx);
+	size = le32toh(hdr->size);
+	dst_port = le32toh(hdr->dst_port_id);
+
+	if (ver != QRTR_PROTO_VER_1 || size > len - sizeof(*hdr))
+		return;
+	payload = (const uint8_t *)data + sizeof(*hdr);
+
+	sx_xlock(&qrtr_lock);
+	ep = qrtr_find_ep_by_mhi_locked(mhi_ctrl);
+	sx_xunlock(&qrtr_lock);
+	if (ep == NULL)
+		return;
+
+	switch (type) {
+	case QRTR_TYPE_HELLO:
+		qrtr_rx_hello(mhi_ctrl);
+		break;
+	case QRTR_TYPE_BYE:
+		qrtr_rx_bye(mhi_ctrl, wire_src_node);
+		break;
+	case QRTR_TYPE_NEW_SERVER:
+		qrtr_rx_new_server(mhi_ctrl, payload, size);
+		break;
+	case QRTR_TYPE_DEL_SERVER:
+		qrtr_rx_del_server(mhi_ctrl, payload, size);
+		break;
+	case QRTR_TYPE_DATA:
+		qrtr_rx_data(mhi_ctrl, payload, size, wire_src_node, src_port,
+		    dst_port, confirm_rx);
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+qrtr_mhi_on_ready(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_qrtr_endpoint *ep;
+	bool send_hello;
+
+	send_hello = false;
+	sx_xlock(&qrtr_lock);
+	ep = qrtr_find_ep_by_mhi_locked(mhi_ctrl);
+	if (ep == NULL) {
+		ep = malloc(sizeof(*ep), M_LKPIQMI, M_WAITOK | M_ZERO);
+		ep->mhi_ctrl = mhi_ctrl;
+		ep->hello_sent = true;
+		list_add_tail(&ep->list, &qrtr_endpoints);
+		send_hello = true;
+	} else if (!ep->hello_sent) {
+		ep->hello_sent = true;
+		send_hello = true;
+	}
+	sx_xunlock(&qrtr_lock);
+
+	if (send_hello)
+		qrtr_send_hello(mhi_ctrl);
+}
+
+static void
+qrtr_mhi_on_down(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_qrtr_endpoint *ep;
+	struct lkpi_qrtr_node *qnode, *qtmp;
+	struct lkpi_qrtr_server *srv, *tmp;
+
+	sx_xlock(&qrtr_lock);
+	ep = qrtr_find_ep_by_mhi_locked(mhi_ctrl);
+	if (ep != NULL) {
+		list_del(&ep->list);
+		free(ep, M_LKPIQMI);
+	}
+	list_for_each_entry_safe(qnode, qtmp, &qrtr_nodes, list) {
+		if (qnode->mhi_ctrl == mhi_ctrl) {
+			list_del(&qnode->list);
+			free(qnode, M_LKPIQMI);
+		}
+	}
+	list_for_each_entry_safe(srv, tmp, &qrtr_servers, list) {
+		if (srv->mhi_ctrl == mhi_ctrl) {
+			list_del(&srv->list);
+			qrtr_notify_server_removed_locked(srv);
+			free(srv, M_LKPIQMI);
+		}
+	}
+	sx_xunlock(&qrtr_lock);
+}
+
