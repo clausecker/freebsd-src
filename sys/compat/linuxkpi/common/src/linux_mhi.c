@@ -1490,6 +1490,162 @@ mhi_alloc_event_rings(struct lkpi_mhi_priv *priv)
 	return (0);
 }
 
+static int
+mhi_alloc_chans(struct lkpi_mhi_priv *priv)
+{
+	const struct mhi_controller_config *cfg;
+	const struct mhi_channel_config *ccfg;
+	struct device *dev;
+	struct lkpi_mhi_chan *ch;
+	size_t buf_len;
+	uint32_t j;
+	int i;
+
+	cfg = priv->cfg;
+	dev = priv->mhi_ctrl->cntrl_dev;
+	buf_len = cfg->buf_len != 0 ? (size_t)cfg->buf_len :
+	    MHI_DEFAULT_BUF_LEN;
+	if (cfg->num_channels > 0)
+		priv->chans = mallocarray((size_t)cfg->num_channels,
+		    sizeof(*priv->chans), M_LKPIMHI, M_WAITOK | M_ZERO);
+	priv->num_chans = 0;
+	for (i = 0; i < cfg->num_channels; i++) {
+		ccfg = &cfg->ch_cfg[i];
+		ch = &priv->chans[i];
+
+		if (ccfg->num < 0 || ccfg->num >= cfg->max_channels ||
+		    ccfg->event_ring < 0 ||
+		    ccfg->event_ring >= cfg->num_events ||
+		    ccfg->num_elements < 2 || ccfg->num_elements > 65536 ||
+		    mhi_find_chan(priv, (uint32_t)ccfg->num) != NULL)
+			return (-EINVAL);
+		mtx_init(&ch->lock, "lkpimhi_ch", NULL, MTX_DEF);
+		priv->num_chans++;
+		ch->num = (uint32_t)ccfg->num;
+		ch->er_idx = (uint32_t)ccfg->event_ring;
+		ch->dir = ccfg->dir;
+		ch->buf_len = buf_len;
+		ch->chcfg = MHI_CH_STATE_ENABLED |
+		    (((uint32_t)ccfg->doorbell & 0x3u) << 8) |
+		    (((uint32_t)ccfg->pollcfg & 0x3fu) << 10);
+
+		ch->ring.nelem = (uint32_t)ccfg->num_elements;
+		ch->ring.len = (size_t)ch->ring.nelem *
+		    sizeof(struct mhi_ring_element);
+		ch->ring.base = dma_alloc_coherent(dev, ch->ring.len,
+		    &ch->ring.dma_base, GFP_KERNEL);
+		if (ch->ring.base == NULL)
+			return (-ENOMEM);
+		memset(ch->ring.base, 0, ch->ring.len);
+		ch->ring.db_off = priv->chdb_off + ch->num * 8;
+
+		ch->bufs = mallocarray(ch->ring.nelem, sizeof(*ch->bufs),
+		    M_LKPIMHI, M_WAITOK | M_ZERO);
+		for (j = 0; j < ch->ring.nelem; j++) {
+			ch->bufs[j].vaddr = dma_alloc_coherent(dev, buf_len,
+			    &ch->bufs[j].dma_addr, GFP_KERNEL);
+			if (ch->bufs[j].vaddr == NULL)
+				return (-ENOMEM);
+			ch->bufs[j].len = buf_len;
+		}
+
+		if (ccfg->name != NULL && strcmp(ccfg->name, "IPCR") == 0) {
+			if (ch->dir == DMA_TO_DEVICE)
+				priv->ipcr_tx = ch;
+			else
+				priv->ipcr_rx = ch;
+		}
+	}
+	return (0);
+}
+
+static int
+mhi_request_irqs(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_controller *mhi_ctrl;
+	unsigned long irq_flags;
+	int i, irq_idx, prev, ret;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	/*
+	 * Request MHI IRQs (vector 0 = BHI, vector 1+ = ERs).  Always include
+	 * IRQF_SHARED so 1-MSI fallback and shared ER vectors work even when
+	 * the controller leaves irq_flags == 0.
+	 */
+	irq_flags = mhi_ctrl->irq_flags | IRQF_SHARED;
+	ret = request_irq(mhi_ctrl->irq[0], mhi_bhi_irq_handler, irq_flags,
+	    "mhi_bhi", priv);
+	if (ret != 0) {
+		printf("linuxkpi_mhi: failed to request BHI irq %d: %d\n",
+		    mhi_ctrl->irq[0], ret);
+		return (ret);
+	}
+	for (i = 0; i < priv->num_ers; i++) {
+		irq_idx = priv->ers[i].irq_idx;
+		ret = request_irq(mhi_ctrl->irq[irq_idx], mhi_er_irq_handler,
+		    irq_flags, "mhi_er", &priv->ers[i]);
+		if (ret != 0) {
+			printf("linuxkpi_mhi: failed to request ER%d irq %d: "
+			    "%d\n", i, mhi_ctrl->irq[irq_idx], ret);
+			while (--i >= 0) {
+				prev = priv->ers[i].irq_idx;
+				free_irq(mhi_ctrl->irq[prev], &priv->ers[i]);
+			}
+			free_irq(mhi_ctrl->irq[0], priv);
+			return (ret);
+		}
+	}
+	priv->irqs_requested = true;
+	return (0);
+}
+
+int
+linuxkpi_mhi_prepare_for_power_up(struct mhi_controller *mhi_ctrl)
+{
+	struct lkpi_mhi_priv *priv;
+	const struct mhi_controller_config *cfg;
+	int ret;
+
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return (-EINVAL);
+	priv = mhi_ctrl->lkpi_priv;
+	if (priv->prepared)
+		return (0);
+
+	cfg = priv->cfg;
+	if (cfg->max_channels <= 0 || cfg->max_channels > 256 ||
+	    cfg->num_events <= 0 || cfg->num_events > UINT8_MAX ||
+	    cfg->num_channels < 0 || cfg->num_channels > cfg->max_channels ||
+	    cfg->buf_len < 0 || cfg->buf_len > UINT16_MAX ||
+	    cfg->event_cfg == NULL ||
+	    (cfg->num_channels > 0 && cfg->ch_cfg == NULL) ||
+	    mhi_ctrl->reg_len < MHI_MMIO_MIN_LEN)
+		return (-EINVAL);
+
+	ret = mhi_prepare_mmio_and_rddm(priv);
+	if (ret != 0)
+		return (ret);
+	ret = mhi_alloc_ctxts_and_cmd_ring(priv);
+	if (ret != 0)
+		goto fail;
+	ret = mhi_alloc_event_rings(priv);
+	if (ret != 0)
+		goto fail;
+	ret = mhi_alloc_chans(priv);
+	if (ret != 0)
+		goto fail;
+	ret = mhi_request_irqs(priv);
+	if (ret != 0)
+		goto fail;
+
+	priv->prepared = true;
+	return (0);
+
+fail:
+	linuxkpi_mhi_unprepare_after_power_down(mhi_ctrl);
+	return (ret);
+}
+
 static void
 mhi_sync_irqs(struct lkpi_mhi_priv *priv)
 {
