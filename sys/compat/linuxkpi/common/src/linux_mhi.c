@@ -1319,6 +1319,177 @@ linuxkpi_mhi_unregister_controller(struct mhi_controller *mhi_ctrl)
 
 	pr_debug("%s: TODO\n", __func__);
 }
+static int
+mhi_prepare_mmio_and_rddm(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_controller *mhi_ctrl;
+	const struct mhi_controller_config *cfg;
+	size_t max_ch_db, seg_len;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	cfg = priv->cfg;
+
+	priv->chdb_off = mhi_read_reg(mhi_ctrl, CHDBOFF);
+	priv->erdb_off = mhi_read_reg(mhi_ctrl, ERDBOFF);
+	priv->bhi_off = mhi_read_reg(mhi_ctrl, BHI_OFFSET);
+	priv->bhie_off = mhi_read_reg(mhi_ctrl, BHIE_OFFSET);
+
+	max_ch_db = max(cfg->max_channels, MHI_DEV_WAKE_DB + 1);
+	if (!mhi_reg_range_valid(mhi_ctrl, priv->bhi_off, BHI_MMIO_LEN) ||
+	    !mhi_reg_range_valid(mhi_ctrl, priv->chdb_off, max_ch_db * 8) ||
+	    !mhi_reg_range_valid(mhi_ctrl, priv->erdb_off,
+	    (size_t)cfg->num_events * 8)) {
+		printf("linuxkpi_mhi: invalid MMIO offsets "
+		    "(bhi=0x%x chdb=0x%x erdb=0x%x reg_len=0x%zx)\n",
+		    priv->bhi_off, priv->chdb_off, priv->erdb_off,
+		    mhi_ctrl->reg_len);
+		return (-EIO);
+	}
+
+	if (priv->bhie_off != 0 &&
+	    !mhi_reg_range_valid(mhi_ctrl, priv->bhie_off, BHIE_MMIO_LEN)) {
+		if (mhi_ctrl->fbc_download) {
+			printf("linuxkpi_mhi: invalid BHIe offset 0x%x "
+			    "(reg_len=0x%zx)\n", priv->bhie_off,
+			    mhi_ctrl->reg_len);
+			return (-EIO);
+		}
+		priv->bhie_off = 0;
+	} else if (priv->bhie_off == 0 && mhi_ctrl->fbc_download) {
+		printf("linuxkpi_mhi: BHIe offset missing for fbc_download\n");
+		return (-EIO);
+	}
+
+	/* Clear BHIe TX/RX vector registers (POR values are undefined) */
+	if (priv->bhie_off != 0) {
+		mhi_write_reg64(mhi_ctrl,
+		    priv->bhie_off + BHIE_TXVECADDR_LOW_OFFS, 0);
+		mhi_write_reg(mhi_ctrl,
+		    priv->bhie_off + BHIE_TXVECSIZE_OFFS, 0);
+		mhi_write_reg(mhi_ctrl,
+		    priv->bhie_off + BHIE_TXVECDB_OFFS, 0);
+		mhi_write_reg(mhi_ctrl,
+		    priv->bhie_off + BHIE_TXVECSTATUS_OFFS, 0);
+		mhi_write_reg64(mhi_ctrl,
+		    priv->bhie_off + BHIE_RXVECADDR_LOW_OFFS, 0);
+		mhi_write_reg(mhi_ctrl,
+		    priv->bhie_off + BHIE_RXVECSIZE_OFFS, 0);
+		mhi_write_reg(mhi_ctrl,
+		    priv->bhie_off + BHIE_RXVECDB_OFFS, 0);
+		mhi_write_reg(mhi_ctrl,
+		    priv->bhie_off + BHIE_RXVECSTATUS_OFFS, 0);
+		/*
+		 * Allocate and program the BHIe RX vector table for firmware
+		 * crash dumps (RDDM).  Even though host-side coredump
+		 * extraction (mhi_download_rddm_image) is not wired up yet,
+		 * Qualcomm firmware requires a valid BHIE_RXVEC target table
+		 * when rddm_size != 0 in order to transition cleanly into
+		 * MHI_EE_RDDM upon a crash and notify the driver's recovery
+		 * work via MHI_CB_EE_RDDM.
+		 */
+		if (mhi_ctrl->rddm_size != 0) {
+			seg_len = mhi_ctrl->seg_len != 0 ?
+			    mhi_ctrl->seg_len : 512 * 1024;
+			(void)mhi_bhie_vec_alloc(mhi_ctrl->cntrl_dev,
+			    mhi_ctrl->rddm_size, seg_len, &priv->rddm_img);
+			mhi_rddm_program(priv);
+		}
+	}
+	return (0);
+}
+
+static int
+mhi_alloc_ctxts_and_cmd_ring(struct lkpi_mhi_priv *priv)
+{
+	const struct mhi_controller_config *cfg;
+	struct device *dev;
+
+	cfg = priv->cfg;
+	dev = priv->mhi_ctrl->cntrl_dev;
+
+	priv->chan_ctxt_sz =
+	    (size_t)cfg->max_channels * sizeof(struct mhi_chan_ctxt);
+	priv->chan_ctxt = dma_alloc_coherent(dev, priv->chan_ctxt_sz,
+	    &priv->chan_ctxt_dma, GFP_KERNEL);
+	if (priv->chan_ctxt == NULL)
+		return (-ENOMEM);
+	memset(priv->chan_ctxt, 0, priv->chan_ctxt_sz);
+
+	priv->er_ctxt_sz =
+	    (size_t)cfg->num_events * sizeof(struct mhi_event_ctxt);
+	priv->er_ctxt = dma_alloc_coherent(dev, priv->er_ctxt_sz,
+	    &priv->er_ctxt_dma, GFP_KERNEL);
+	if (priv->er_ctxt == NULL)
+		return (-ENOMEM);
+	memset(priv->er_ctxt, 0, priv->er_ctxt_sz);
+
+	priv->cmd_ctxt = dma_alloc_coherent(dev, sizeof(*priv->cmd_ctxt),
+	    &priv->cmd_ctxt_dma, GFP_KERNEL);
+	if (priv->cmd_ctxt == NULL)
+		return (-ENOMEM);
+	memset(priv->cmd_ctxt, 0, sizeof(*priv->cmd_ctxt));
+
+	priv->cmd_ring.nelem = MHI_CMD_RING_ELEMS;
+	priv->cmd_ring.len = priv->cmd_ring.nelem *
+	    sizeof(struct mhi_ring_element);
+	priv->cmd_ring.base = dma_alloc_coherent(dev, priv->cmd_ring.len,
+	    &priv->cmd_ring.dma_base, GFP_KERNEL);
+	if (priv->cmd_ring.base == NULL)
+		return (-ENOMEM);
+	memset(priv->cmd_ring.base, 0, priv->cmd_ring.len);
+	priv->cmd_ring.rp_idx = 0;
+	priv->cmd_ring.wp_idx = 0;
+	priv->cmd_ring.db_off = CRDB_LOWER;
+	return (0);
+}
+
+static int
+mhi_alloc_event_rings(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_controller *mhi_ctrl;
+	const struct mhi_controller_config *cfg;
+	const struct mhi_event_config *ecfg;
+	struct device *dev;
+	struct lkpi_mhi_er *er;
+	int i;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	cfg = priv->cfg;
+	dev = mhi_ctrl->cntrl_dev;
+
+	priv->ers = mallocarray((size_t)cfg->num_events, sizeof(*priv->ers),
+	    M_LKPIMHI, M_WAITOK | M_ZERO);
+	priv->num_ers = 0;
+	for (i = 0; i < cfg->num_events; i++) {
+		ecfg = &cfg->event_cfg[i];
+		er = &priv->ers[i];
+
+		if (ecfg->num_elements < 2 || ecfg->num_elements > 65536 ||
+		    ecfg->irq < 0 || ecfg->irq_moderation_ms < 0)
+			return (-EINVAL);
+		er->mhi_ctrl = mhi_ctrl;
+		er->idx = i;
+		er->irq_idx = ecfg->irq < mhi_ctrl->nr_irqs ? ecfg->irq : 0;
+		er->intmod =
+		    ((uint32_t)ecfg->irq_moderation_ms & 0xffffu) << 16;
+		er->hw_ev = (ecfg->hardware_event != 0);
+		INIT_WORK(&er->work, mhi_process_er_work);
+		mtx_init(&er->lock, "lkpimhi_er", NULL, MTX_DEF);
+		priv->num_ers++;
+
+		er->ring.nelem = (uint32_t)ecfg->num_elements;
+		er->ring.len = (size_t)er->ring.nelem *
+		    sizeof(struct mhi_ring_element);
+		er->ring.base = dma_alloc_coherent(dev, er->ring.len,
+		    &er->ring.dma_base, GFP_KERNEL);
+		if (er->ring.base == NULL)
+			return (-ENOMEM);
+		memset(er->ring.base, 0, er->ring.len);
+		er->ring.db_off = priv->erdb_off + (uint32_t)i * 8;
+	}
+	return (0);
+}
+
 static void
 mhi_sync_irqs(struct lkpi_mhi_priv *priv)
 {
