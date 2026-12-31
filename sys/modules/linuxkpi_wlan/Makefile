@@ -7,6 +7,7 @@ SRCS+=	linuxkpi_80211_pm.c
 
 # QCA ath1[12]k support.  Needs to move to generic LinuxKPI for qaic or wwan.
 SRCS+=	linux_mhi.c
+SRCS+=	linux_qmi.c
 
 SRCS+=	opt_wlan.h
 SRCS+=	${LINUXKPI_GENSRCS}
