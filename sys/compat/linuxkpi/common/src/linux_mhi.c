@@ -726,6 +726,54 @@ mhi_process_er_work(struct work_struct *work)
 		queue_work(priv->wq, &er->work);
 }
 
+/*
+ * Check BHI execution environment and MHISTATUS transitions signaled on MHI
+ * vector 0 (notably firmware crash entry into MHI_EE_RDDM or SYS_ERR when
+ * DMA event rings have halted).
+ */
+static void
+mhi_bhi_work(struct work_struct *work)
+{
+	struct lkpi_mhi_priv *priv;
+	struct mhi_controller *mhi_ctrl;
+	uint32_t ee, state, status;
+
+	priv = container_of(work, struct lkpi_mhi_priv, bhi_work);
+	if (!priv->prepared || !priv->active)
+		return;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	ee = mhi_get_ee(priv);
+	status = mhi_read_reg(mhi_ctrl, MHISTATUS);
+	if (ee == 0xffffffffu || status == 0xffffffffu)
+		return;
+
+	if (ee == MHI_EE_RDDM && priv->last_ee != MHI_EE_RDDM) {
+		priv->last_ee = ee;
+		if (mhi_ctrl->status_cb != NULL)
+			mhi_ctrl->status_cb(mhi_ctrl, MHI_CB_EE_RDDM);
+	}
+	state = (status & MHISTATUS_MHISTATE_MASK) >> MHISTATUS_MHISTATE_SHIFT;
+	if (!priv->syserr_notified &&
+	    ((status & MHISTATUS_SYSERR_MASK) != 0 ||
+	    state == MHI_STATE_SYS_ERR)) {
+		priv->syserr_notified = true;
+		if (mhi_ctrl->status_cb != NULL)
+			mhi_ctrl->status_cb(mhi_ctrl, MHI_CB_SYS_ERROR);
+	}
+}
+
+static irqreturn_t
+mhi_bhi_irq_handler(int irq __unused, void *data)
+{
+	struct lkpi_mhi_priv *priv;
+
+	priv = data;
+	if (priv != NULL && priv->active && priv->wq != NULL)
+		queue_work(priv->wq, &priv->bhi_work);
+	return (IRQ_HANDLED);
+}
+
 static irqreturn_t
 mhi_er_irq_handler(int irq __unused, void *data)
 {
@@ -804,6 +852,98 @@ mhi_send_cmd(struct lkpi_mhi_priv *priv, uint32_t chid, uint32_t cmd_type)
 		return (-EIO);
 	}
 	return (0);
+}
+
+static void
+mhi_bhie_vec_free(struct device *dev, struct lkpi_bhie_vec *vec)
+{
+	size_t i;
+
+	if (vec->segs != NULL) {
+		for (i = 0; i < vec->nsegs; i++) {
+			if (vec->segs[i].vaddr != NULL)
+				dma_free_coherent(dev, vec->segs[i].len,
+				    vec->segs[i].vaddr, vec->segs[i].dma_addr);
+		}
+		free(vec->segs, M_LKPIMHI);
+		vec->segs = NULL;
+		vec->nsegs = 0;
+	}
+	if (vec->tbl != NULL) {
+		dma_free_coherent(dev, vec->tbl_sz, vec->tbl, vec->tbl_dma);
+		vec->tbl = NULL;
+		vec->tbl_sz = 0;
+	}
+}
+
+static int
+mhi_bhie_vec_alloc(struct device *dev, size_t total_sz, size_t seg_len,
+    struct lkpi_bhie_vec *vec)
+{
+	size_t chunk, i, nsegs, rem;
+
+	if (total_sz == 0 || seg_len == 0)
+		return (-EINVAL);
+	nsegs = howmany(total_sz, seg_len);
+	if (nsegs == 0 ||
+	    nsegs > UINT32_MAX / sizeof(struct bhi_vec_entry))
+		return (-EINVAL);
+
+	vec->segs = mallocarray(nsegs, sizeof(*vec->segs), M_LKPIMHI,
+	    M_WAITOK | M_ZERO);
+	vec->nsegs = nsegs;
+	vec->tbl_sz = sizeof(struct bhi_vec_entry) * nsegs;
+	vec->tbl = dma_alloc_coherent(dev, vec->tbl_sz, &vec->tbl_dma,
+	    GFP_KERNEL);
+	if (vec->tbl == NULL) {
+		mhi_bhie_vec_free(dev, vec);
+		return (-ENOMEM);
+	}
+
+	for (i = 0, rem = total_sz; i < nsegs; i++) {
+		chunk = min(rem, seg_len);
+		vec->segs[i].vaddr = dma_alloc_coherent(dev, chunk,
+		    &vec->segs[i].dma_addr, GFP_KERNEL);
+		if (vec->segs[i].vaddr == NULL) {
+			mhi_bhie_vec_free(dev, vec);
+			return (-ENOMEM);
+		}
+		vec->segs[i].len = chunk;
+		vec->tbl[i].dma_addr = htole64((uint64_t)vec->segs[i].dma_addr);
+		vec->tbl[i].size = htole64(chunk);
+		rem -= chunk;
+	}
+	return (0);
+}
+
+static void
+mhi_free_boot_fw_dma(struct lkpi_mhi_priv *priv)
+{
+	struct device *dev;
+
+	dev = priv->mhi_ctrl->cntrl_dev;
+	mhi_bhie_vec_free(dev, &priv->fbc_img);
+	if (priv->sbl_buf != NULL) {
+		dma_free_coherent(dev, priv->sbl_sz, priv->sbl_buf,
+		    priv->sbl_dma);
+		priv->sbl_buf = NULL;
+	}
+}
+
+static void
+mhi_rddm_program(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_controller *mhi_ctrl;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	if (priv->rddm_img.tbl == NULL || priv->bhie_off == 0)
+		return;
+
+	mhi_write_reg64(mhi_ctrl, priv->bhie_off + BHIE_RXVECADDR_LOW_OFFS,
+	    (uint64_t)priv->rddm_img.tbl_dma);
+	mhi_write_reg(mhi_ctrl, priv->bhie_off + BHIE_RXVECSIZE_OFFS,
+	    (uint32_t)priv->rddm_img.tbl_sz);
+	mhi_write_reg(mhi_ctrl, priv->bhie_off + BHIE_RXVECDB_OFFS, 1);
 }
 
 struct mhi_controller *
