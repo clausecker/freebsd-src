@@ -33,19 +33,25 @@
 
 #include <sys/param.h>
 #include <sys/bus.h>
-#include <sys/rman.h>
 #include <sys/interrupt.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
+#include <sys/rman.h>
 
 struct irq_ent {
 	struct list_head	links;
-	struct device	*dev;
-	struct resource	*res;
-	void		*arg;
-	irqreturn_t	(*handler)(int, void *);
-	irqreturn_t	(*thread_handler)(int, void *);
-	void		*tag;
-	unsigned int	irq;
+	struct device		*dev;
+	struct resource		*res;
+	void			*arg;
+	irqreturn_t		(*handler)(int, void *);
+	irqreturn_t		(*thread_handler)(int, void *);
+	void			*tag;
+	unsigned int		irq;
 };
+
+static struct mtx lkpi_irq_list_lock;
+MTX_SYSINIT(lkpi_irq_list_lock, &lkpi_irq_list_lock, "lkpi_irq_list", MTX_DEF);
 
 static inline int
 lkpi_irq_rid(struct device *dev, unsigned int irq)
@@ -58,15 +64,28 @@ lkpi_irq_rid(struct device *dev, unsigned int irq)
 }
 
 static inline struct irq_ent *
-lkpi_irq_ent(struct device *dev, unsigned int irq)
+lkpi_irq_ent_locked(struct device *dev, unsigned int irq, void *arg)
 {
-	struct irq_ent *irqe;
+	struct irq_ent *irqe, *fallback;
 
-	list_for_each_entry(irqe, &dev->irqents, links)
-		if (irqe->irq == irq)
+	mtx_assert(&lkpi_irq_list_lock, MA_OWNED);
+	fallback = NULL;
+	list_for_each_entry(irqe, &dev->irqents, links) {
+		if (irqe->irq != irq)
+			continue;
+		if (irqe->arg == arg)
 			return (irqe);
+		if (fallback == NULL)
+			fallback = irqe;
+	}
 
-	return (NULL);
+	return (arg == NULL ? fallback : NULL);
+}
+
+static irqreturn_t
+lkpi_irq_default_primary_handler(int irq __unused, void *arg __unused)
+{
+	return (IRQ_WAKE_THREAD);
 }
 
 static void
@@ -89,12 +108,16 @@ lkpi_irq_handler(void *ent)
 static inline void
 lkpi_irq_release(struct device *dev, struct irq_ent *irqe)
 {
+	mtx_lock(&lkpi_irq_list_lock);
+	if (!list_empty(&irqe->links))
+		list_del_init(&irqe->links);
+	mtx_unlock(&lkpi_irq_list_lock);
+
 	if (irqe->tag != NULL)
 		bus_teardown_intr(dev->bsddev, irqe->res, irqe->tag);
 	if (irqe->res != NULL)
 		bus_release_resource(dev->bsddev, SYS_RES_IRQ,
 		    rman_get_rid(irqe->res), irqe->res);
-	list_del(&irqe->links);
 }
 
 static void
@@ -112,7 +135,7 @@ lkpi_devm_irq_release(struct device *dev, void *p)
 int
 lkpi_request_irq(struct device *xdev, unsigned int irq,
     irq_handler_t handler, irq_handler_t thread_handler,
-    unsigned long flags, const char *name, void *arg)
+    unsigned long flags, const char *name __unused, void *arg)
 {
 	struct resource *res;
 	struct irq_ent *irqe;
@@ -121,11 +144,16 @@ lkpi_request_irq(struct device *xdev, unsigned int irq,
 	int error;
 	int rid;
 
+	if (handler == NULL) {
+		if (thread_handler == NULL)
+			return (-EINVAL);
+		handler = lkpi_irq_default_primary_handler;
+	}
 	dev = lkpi_pci_find_irq_dev(irq);
 	if (dev == NULL)
-		return -ENXIO;
+		return (-ENXIO);
 	if (xdev != NULL && xdev != dev)
-		return -ENXIO;
+		return (-ENXIO);
 	rid = lkpi_irq_rid(dev, irq);
 	resflags = RF_ACTIVE;
 	if ((flags & IRQF_SHARED) != 0)
@@ -138,6 +166,11 @@ lkpi_request_irq(struct device *xdev, unsigned int irq,
 		    GFP_KERNEL | __GFP_ZERO);
 	else
 		irqe = kzalloc(sizeof(*irqe), GFP_KERNEL);
+	if (irqe == NULL) {
+		bus_release_resource(dev->bsddev, SYS_RES_IRQ, rid, res);
+		return (-ENOMEM);
+	}
+	INIT_LIST_HEAD(&irqe->links);
 	irqe->dev = dev;
 	irqe->res = res;
 	irqe->arg = arg;
@@ -149,16 +182,18 @@ lkpi_request_irq(struct device *xdev, unsigned int irq,
 	    NULL, lkpi_irq_handler, irqe, &irqe->tag);
 	if (error)
 		goto errout;
+	mtx_lock(&lkpi_irq_list_lock);
 	list_add(&irqe->links, &dev->irqents);
+	mtx_unlock(&lkpi_irq_list_lock);
 	if (xdev != NULL)
 		devres_add(xdev, irqe);
 
-	return 0;
+	return (0);
 
 errout:
 	bus_release_resource(dev->bsddev, SYS_RES_IRQ, rid, irqe->res);
 	if (xdev != NULL)
-		devres_free(irqe);
+		lkpi_devres_free(irqe);
 	else
 		kfree(irqe);
 	return (-error);
@@ -172,12 +207,15 @@ lkpi_enable_irq(unsigned int irq)
 
 	dev = lkpi_pci_find_irq_dev(irq);
 	if (dev == NULL)
-		return -EINVAL;
-	irqe = lkpi_irq_ent(dev, irq);
+		return (-EINVAL);
+	mtx_lock(&lkpi_irq_list_lock);
+	irqe = lkpi_irq_ent_locked(dev, irq, NULL);
+	mtx_unlock(&lkpi_irq_list_lock);
 	if (irqe == NULL || irqe->tag != NULL)
-		return -EINVAL;
-	return -bus_setup_intr(dev->bsddev, irqe->res, INTR_TYPE_NET | INTR_MPSAFE,
-	    NULL, lkpi_irq_handler, irqe, &irqe->tag);
+		return (-EINVAL);
+	return (-bus_setup_intr(dev->bsddev, irqe->res,
+	    INTR_TYPE_NET | INTR_MPSAFE, NULL, lkpi_irq_handler, irqe,
+	    &irqe->tag));
 }
 
 void
@@ -189,7 +227,9 @@ lkpi_disable_irq(unsigned int irq)
 	dev = lkpi_pci_find_irq_dev(irq);
 	if (dev == NULL)
 		return;
-	irqe = lkpi_irq_ent(dev, irq);
+	mtx_lock(&lkpi_irq_list_lock);
+	irqe = lkpi_irq_ent_locked(dev, irq, NULL);
+	mtx_unlock(&lkpi_irq_list_lock);
 	if (irqe == NULL)
 		return;
 	if (irqe->tag != NULL)
@@ -207,45 +247,55 @@ lkpi_bind_irq_to_cpu(unsigned int irq, int cpu_id)
 	if (dev == NULL)
 		return (-ENOENT);
 
-	irqe = lkpi_irq_ent(dev, irq);
+	mtx_lock(&lkpi_irq_list_lock);
+	irqe = lkpi_irq_ent_locked(dev, irq, NULL);
+	mtx_unlock(&lkpi_irq_list_lock);
 	if (irqe == NULL)
 		return (-ENOENT);
 
 	return (-bus_bind_intr(dev->bsddev, irqe->res, cpu_id));
 }
 
-void
-lkpi_free_irq(unsigned int irq, void *device __unused)
+static struct irq_ent *
+lkpi_irq_detach(struct device *xdev, unsigned int irq, void *arg)
 {
 	struct irq_ent *irqe;
 	struct device *dev;
 
 	dev = lkpi_pci_find_irq_dev(irq);
-	if (dev == NULL)
-		return;
-	irqe = lkpi_irq_ent(dev, irq);
+	if (dev == NULL || (xdev != NULL && xdev != dev))
+		return (NULL);
+	mtx_lock(&lkpi_irq_list_lock);
+	irqe = lkpi_irq_ent_locked(dev, irq, arg);
+	if (irqe != NULL)
+		list_del_init(&irqe->links);
+	mtx_unlock(&lkpi_irq_list_lock);
+	return (irqe);
+}
+
+void
+lkpi_free_irq(unsigned int irq, void *device)
+{
+	struct irq_ent *irqe;
+
+	irqe = lkpi_irq_detach(NULL, irq, device);
 	if (irqe == NULL)
 		return;
-	lkpi_irq_release(dev, irqe);
+	lkpi_irq_release(irqe->dev, irqe);
 	kfree(irqe);
 }
 
 void
-lkpi_devm_free_irq(struct device *xdev, unsigned int irq, void *p __unused)
+lkpi_devm_free_irq(struct device *xdev, unsigned int irq, void *p)
 {
-	struct device *dev;
 	struct irq_ent *irqe;
 
-	dev = lkpi_pci_find_irq_dev(irq);
-	if (dev == NULL)
+	if (xdev == NULL)
 		return;
-	if (xdev != dev)
-		return;
-	irqe = lkpi_irq_ent(dev, irq);
+	irqe = lkpi_irq_detach(xdev, irq, p);
 	if (irqe == NULL)
 		return;
-	lkpi_irq_release(dev, irqe);
-	lkpi_devres_unlink(dev, irqe);
+	lkpi_devres_unlink(xdev, irqe);
+	lkpi_irq_release(xdev, irqe);
 	lkpi_devres_free(irqe);
-	return;
 }
