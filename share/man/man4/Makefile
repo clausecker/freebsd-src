@@ -68,6 +68,7 @@ MAN=	aac.4 \
 	at45d.4 \
 	ata.4 \
 	ath.4 \
+	ath11k.4 \
 	ath_hal.4 \
 	atkbd.4 \
 	atkbdc.4 \
@@ -699,6 +700,7 @@ MLINKS+=alc.4 if_alc.4
 MLINKS+=ale.4 if_ale.4
 MLINKS+=altq.4 ALTQ.4
 MLINKS+=ath.4 if_ath.4
+MLINKS+=ath11k.4 if_ath11k.4
 MLINKS+=aue.4 if_aue.4
 MLINKS+=axe.4 if_axe.4
 MLINKS+=bce.4 if_bce.4

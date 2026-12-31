@@ -1,0 +1,102 @@
+.\"
+.\" This file is in the public domain.
+.\"
+.Dd December 29, 2026
+.Dt ATH11K 4
+.Os
+.Sh NAME
+.Nm ath11k
+.Nd Qualcomm Atheros IEEE 802.11ax wireless network driver
+.Sh SYNOPSIS
+The driver will auto-load without any user interaction using
+.Xr devmatch 8
+if enabled in
+.Xr rc.conf 5 .
+.Pp
+Only if auto-loading is explicitly disabled, place the following
+line in
+.Xr rc.conf 5
+to manually load the driver as a module at boot time:
+.Bd -literal -offset indent
+kld_list="${kld_list} if_ath11k"
+.Ed
+.Pp
+It is not possible to load the driver from
+.Xr loader 8 .
+.Sh DESCRIPTION
+The
+.Nm
+driver is derived from Qualcomm's Linux ath11k driver based on
+Linux version 7.0.
+.Pp
+This driver requires firmware to be loaded before it will work.
+The package
+.Pa wifi-firmware-ath11k-kmod
+from the
+.Pa ports/net/wifi-firmware-ath11k-kmod
+port needs to be installed before the driver is loaded.
+Otherwise no
+.Xr wlan 4
+interface can be created using
+.Xr ifconfig 8 .
+One should use
+.Xr fwget 8
+to install the correct firmware package.
+.Pp
+The driver uses the
+.Xr linuxkpi_wlan 4
+and
+.Xr linuxkpi 4
+compat framework to bridge between the Linux and
+native
+.Fx
+driver code as well as to the native
+.Xr net80211 4
+wireless stack.
+.Pp
+While
+.Nm
+hardware supports 802.11a/b/g/n/ac/ax modes,
+supported modes depend on
+.Xr linuxkpi_wlan 4
+and
+.Xr net80211 4 ;
+802.11a/b/g/n/ac (HT/VHT) modes are supported, while 802.11ax (HE) and
+6 GHz operation are not yet supported.
+.Sh HARDWARE
+The
+.Nm
+driver supports PCIe devices with the following chipsets:
+.Pp
+.Bl -bullet -offset indent -compact
+.It
+Qualcomm QCA6390
+.It
+Qualcomm QCN9074
+.It
+Qualcomm WCN6855 (QCNFA765 / QCA2066)
+.El
+.Sh SEE ALSO
+.Xr linuxkpi 4 ,
+.Xr linuxkpi_wlan 4 ,
+.Xr net80211 4 ,
+.Xr wlan 4 ,
+.Xr rc.conf 5 ,
+.Xr networking 7 ,
+.Xr devmatch 8 ,
+.Xr fwget 8 ,
+.Xr ifconfig 8 ,
+.Xr loader 8 ,
+.Xr wpa_supplicant 8
+.Sh HISTORY
+The
+.Nm
+driver first appeared in
+.Fx 16.0 .
+.Sh BUGS
+Certainly.
+.Pp
+IEEE 802.11ax (Wi-Fi 6/6E) and 6 GHz channels are not yet supported by
+.Xr net80211 4
+and
+.Xr linuxkpi_wlan 4 .
