@@ -39,6 +39,9 @@
 #define	smp_mb()	atomic_thread_fence_seq_cst()
 #define	smp_wmb()	atomic_thread_fence_rel()
 #define	smp_rmb()	atomic_thread_fence_acq()
+#define	dma_mb()	atomic_thread_fence_seq_cst()
+#define	dma_wmb()	atomic_thread_fence_rel()
+#define	dma_rmb()	atomic_thread_fence_acq()
 #define	smp_store_mb(x, v)	do { (void)xchg(&(x), v); } while (0)
 #endif
 
@@ -50,6 +53,15 @@
 #endif
 #ifndef	smp_rmb
 #define	smp_rmb()	rmb()
+#endif
+#ifndef	dma_mb
+#define	dma_mb()	mb()
+#endif
+#ifndef	dma_wmb
+#define	dma_wmb()	wmb()
+#endif
+#ifndef	dma_rmb
+#define	dma_rmb()	rmb()
 #endif
 #ifndef	smp_store_mb
 #define	smp_store_mb(x, v)	do { WRITE_ONCE(x, v); smp_mb(); } while (0)
