@@ -1272,16 +1272,15 @@ linuxkpi_mhi_alloc_controller(void)
 {
 	struct mhi_controller *mhi_ctrl;
 
-	mhi_ctrl = malloc(sizeof(*mhi_ctrl), M_LKPIMHI, M_NOWAIT | M_ZERO);
-
+	mhi_ctrl = malloc(sizeof(*mhi_ctrl), M_LKPIMHI, M_WAITOK | M_ZERO);
 	return (mhi_ctrl);
 }
 
 void
 linuxkpi_mhi_free_controller(struct mhi_controller *mhi_ctrl)
 {
-
-	/* What else do we need to check that it is gone? */
+	if (mhi_ctrl == NULL)
+		return;
 	free(mhi_ctrl, M_LKPIMHI);
 }
 
@@ -1289,6 +1288,7 @@ int
 linuxkpi_mhi_register_controller(struct mhi_controller *mhi_ctrl,
     const struct mhi_controller_config *cfg)
 {
+	struct lkpi_mhi_priv *priv;
 
 	if (mhi_ctrl == NULL || cfg == NULL)
 		return (-EINVAL);
@@ -1301,24 +1301,65 @@ linuxkpi_mhi_register_controller(struct mhi_controller *mhi_ctrl,
 	CHECK_FIELD(irq);
 	CHECK_FIELD(reg_len);
 	CHECK_FIELD(nr_irqs);
-
 	CHECK_FIELD(runtime_get);
 	CHECK_FIELD(runtime_put);
 	CHECK_FIELD(status_cb);
 	CHECK_FIELD(read_reg);
 	CHECK_FIELD(write_reg);
 #undef CHECK_FIELD
+	if (mhi_ctrl->nr_irqs <= 0)
+		return (-EINVAL);
 
-	printf("%s: XXX-BZ TODO\n", __func__);
+	priv = malloc(sizeof(*priv), M_LKPIMHI, M_WAITOK | M_ZERO);
+	priv->mhi_ctrl = mhi_ctrl;
+	priv->cfg = cfg;
+	priv->mhi_dev.mhi_cntrl = mhi_ctrl;
+	sx_init(&priv->cmd_lock, "lkpimhi_cmd");
+	mtx_init(&priv->cmd_stat_lock, "lkpimhi_cmdst", NULL, MTX_DEF);
+	mtx_init(&priv->wake_lock, "lkpimhi_wake", NULL, MTX_DEF);
+	init_completion(&priv->cmd_comp);
+	INIT_WORK(&priv->bhi_work, mhi_bhi_work);
+
+	priv->wq = alloc_ordered_workqueue("lkpi_mhi", 0);
+	if (priv->wq == NULL) {
+		mtx_destroy(&priv->wake_lock);
+		mtx_destroy(&priv->cmd_stat_lock);
+		sx_destroy(&priv->cmd_lock);
+		free(priv, M_LKPIMHI);
+		return (-ENOMEM);
+	}
+
+	mhi_ctrl->mhi_dev = &priv->mhi_dev;
+	mhi_ctrl->lkpi_priv = priv;
+
 	return (0);
 }
 
 void
 linuxkpi_mhi_unregister_controller(struct mhi_controller *mhi_ctrl)
 {
+	struct lkpi_mhi_priv *priv;
 
-	pr_debug("%s: TODO\n", __func__);
+	if (mhi_ctrl == NULL || mhi_ctrl->lkpi_priv == NULL)
+		return;
+
+	priv = mhi_ctrl->lkpi_priv;
+	if (priv->powered_up || priv->active)
+		linuxkpi_mhi_power_down(mhi_ctrl, false);
+	if (priv->prepared)
+		linuxkpi_mhi_unprepare_after_power_down(mhi_ctrl);
+	if (priv->wq != NULL) {
+		destroy_workqueue(priv->wq);
+		priv->wq = NULL;
+	}
+	mtx_destroy(&priv->wake_lock);
+	mtx_destroy(&priv->cmd_stat_lock);
+	sx_destroy(&priv->cmd_lock);
+	mhi_ctrl->lkpi_priv = NULL;
+	mhi_ctrl->mhi_dev = NULL;
+	free(priv, M_LKPIMHI);
 }
+
 static int
 mhi_prepare_mmio_and_rddm(struct lkpi_mhi_priv *priv)
 {
