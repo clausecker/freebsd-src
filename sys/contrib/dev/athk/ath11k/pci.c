@@ -1359,6 +1359,11 @@ static struct pci_driver ath11k_pci_driver = {
 #ifdef CONFIG_PM
 	.driver.pm = &ath11k_pci_pm_ops,
 #endif
+#if defined(__FreeBSD__)
+	.bsddriver.name = KBUILD_MODNAME,
+	/* Allow a possible native driver to attach. */
+	.bsd_probe_return = (BUS_PROBE_DEFAULT - 1),
+#endif
 };
 
 static int ath11k_pci_init(void)
