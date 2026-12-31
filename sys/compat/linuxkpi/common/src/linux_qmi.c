@@ -1305,3 +1305,86 @@ qmi_decode_value(const struct qmi_elem_info *ei,
 	return (0);
 }
 
+#define	QMI_OPT_TLV_TYPE_START		0x10
+
+static int
+qmi_decode_message(const uint8_t *buf, size_t len,
+    const struct qmi_elem_info *ei_array, void *c_struct)
+{
+	const struct qmi_elem_info *ei, *len_ei, *opt_ei;
+	uint8_t *base;
+	size_t off, sub_pos;
+	uint32_t seen_mandatory;
+	uint16_t tlv_len;
+	uint8_t tlv_type;
+	int ret;
+	bool prev_opt;
+
+	if (ei_array == NULL || c_struct == NULL)
+		return (0);
+
+	/*
+	 * Clear top-level optional presence flags and variable-length counts
+	 * first so callers reusing a destination struct across messages never
+	 * observe stale flags from a prior decode.
+	 */
+	base = c_struct;
+	for (ei = ei_array; ei->data_type != QMI_EOTI; ei++) {
+		if (ei->data_type == QMI_OPT_FLAG) {
+			base[ei->offset] = 0;
+		} else if (ei->data_type == QMI_DATA_LEN) {
+			KASSERT(__is_aligned(base + ei->offset,
+			    sizeof(uint32_t)),
+			    ("%s: data_len %p not aligned to %zu", __func__,
+			    base + ei->offset, sizeof(uint32_t)));
+			*(uint32_t *)(void *)(base + ei->offset) = 0;
+		}
+	}
+
+	off = 0;
+	seen_mandatory = 0;
+	while (off < len) {
+		if (len - off < 3)
+			return (-EINVAL);
+		tlv_type = buf[off];
+		tlv_len = le16dec(buf + off + 1);
+		off += 3;
+		if (tlv_len > len - off)
+			return (-EINVAL);
+
+		ei = qmi_find_ei(ei_array, tlv_type, &opt_ei, &len_ei);
+		if (ei == NULL) {
+			if (tlv_type < QMI_OPT_TLV_TYPE_START)
+				return (-EINVAL);
+		} else {
+			sub_pos = 0;
+			ret = qmi_decode_value(ei, len_ei, buf + off, tlv_len,
+			    &sub_pos, c_struct, 1);
+			if (ret != 0)
+				return (ret);
+			if (opt_ei != NULL)
+				base[opt_ei->offset] = 1;
+			if (tlv_type < QMI_OPT_TLV_TYPE_START)
+				seen_mandatory |= (1u << tlv_type);
+		}
+		off += tlv_len;
+	}
+
+	/* Verify that every mandatory top-level TLV was present. */
+	prev_opt = false;
+	for (ei = ei_array; ei->data_type != QMI_EOTI; ei++) {
+		if (ei->data_type == QMI_OPT_FLAG) {
+			prev_opt = true;
+			continue;
+		}
+		if (ei->data_type == QMI_DATA_LEN)
+			continue;
+		if (!prev_opt && ei->tlv_type < QMI_OPT_TLV_TYPE_START &&
+		    (seen_mandatory & (1u << ei->tlv_type)) == 0)
+			return (-EPROTO);
+		prev_opt = false;
+	}
+
+	return (0);
+}
+
