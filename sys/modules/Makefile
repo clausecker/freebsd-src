@@ -56,6 +56,8 @@ SUBDIR=	\
 	ath_hal_ar9300 \
 	ath_main \
 	ath_rate \
+	${_ath11k} \
+	${_athk_common} \
 	${_autofs} \
 	axgbe \
 	backlight \
@@ -570,6 +572,10 @@ SUBDIR+=	linux_common
 # LinuxKPI based wireless drivers.
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
     ${MACHINE_CPUARCH} == "riscv"
+.if ${KERN_OPTS:MDEV_PCI}
+_ath11k=	ath11k
+_athk_common=	athk_common
+.endif
 _iwlwifi=	iwlwifi
 _rtw88=		rtw88
 # rtw89 currently cannot be compiled without ACPI (seems also broken in Linux).

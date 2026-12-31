@@ -1,3 +1,5 @@
+.include <kmod.opts.mk>
+
 DEVDIR=	${SRCTOP}/sys/contrib/dev/athk
 
 .PATH: ${DEVDIR}
@@ -32,5 +34,7 @@ CFLAGS+=	${LINUXKPI_INCLUDES}
 
 CFLAGS+=	-DKBUILD_MODNAME='"athk_common"'
 CFLAGS+=	-DLINUXKPI_VERSION=70000
+
+EXPORT_SYMS=	YES
 
 .include <bsd.kmod.mk>
