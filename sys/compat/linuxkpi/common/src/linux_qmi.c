@@ -1752,3 +1752,85 @@ linuxkpi_qmi_txn_wait(struct qmi_txn *txn, unsigned long timeout)
 	return (qmi_txn_finish(priv, txn));
 }
 
+ssize_t
+linuxkpi_qmi_send_request(struct qmi_handle *handle, struct sockaddr_qrtr *sq,
+    struct qmi_txn *txn, int msg_id, size_t len,
+    const struct qmi_elem_info *ei, const void *c_struct)
+{
+	struct lkpi_qmi_priv *priv;
+	struct lkpi_qrtr_node *qnode;
+	struct qrtr_hdr_v1 *qhdr;
+	struct qmi_header *hdr;
+	uint32_t dst_node, dst_port;
+	size_t cap, msg_len, pos, qrtr_len;
+	uint8_t *qrtr_buf;
+	int ret;
+
+	if (handle == NULL || handle->lkpi_priv == NULL || txn == NULL)
+		return (-EINVAL);
+	if (len > UINT16_MAX)
+		return (-EMSGSIZE);
+	priv = handle->lkpi_priv;
+
+	mtx_lock(&priv->lock);
+	if (priv->closing) {
+		mtx_unlock(&priv->lock);
+		return (-ESHUTDOWN);
+	}
+	if (sq != NULL) {
+		dst_node = sq->sq_node;
+		dst_port = sq->sq_port;
+	} else if (priv->connected) {
+		dst_node = priv->peer_node;
+		dst_port = priv->peer_port;
+	} else {
+		mtx_unlock(&priv->lock);
+		return (-ENOTCONN);
+	}
+	mtx_unlock(&priv->lock);
+
+	cap = sizeof(*qhdr) + sizeof(*hdr) + len;
+	qrtr_buf = malloc(roundup2(cap, 4), M_LKPIQMI, M_WAITOK | M_ZERO);
+	pos = sizeof(*qhdr) + sizeof(*hdr);
+
+	if (ei != NULL && c_struct != NULL) {
+		ret = qmi_encode_struct(ei, qrtr_buf, cap, &pos, c_struct, 1);
+		if (ret != 0) {
+			printf("linuxkpi_qmi: encode req 0x%x failed: %d\n",
+			    msg_id, ret);
+			free(qrtr_buf, M_LKPIQMI);
+			return (ret);
+		}
+	}
+	msg_len = pos - sizeof(*qhdr) - sizeof(*hdr);
+
+	hdr = (struct qmi_header *)(qrtr_buf + sizeof(*qhdr));
+	hdr->type = QMI_REQUEST;
+	hdr->txn_id = htole16(txn->id);
+	hdr->msg_id = htole16((uint16_t)msg_id);
+	hdr->msg_len = htole16((uint16_t)msg_len);
+
+	qrtr_format_frame(qrtr_buf, QRTR_TYPE_DATA, QRTR_HOST_NODE,
+	    priv->local_port, dst_node, dst_port, NULL,
+	    sizeof(*hdr) + msg_len);
+	qrtr_len = roundup2(pos, 4);
+
+	sx_xlock(&qrtr_lock);
+	qnode = qrtr_find_node_by_host_nid_locked(dst_node);
+	if (qnode == NULL ||
+	    qrtr_find_ep_by_mhi_locked(qnode->mhi_ctrl) == NULL) {
+		sx_xunlock(&qrtr_lock);
+		free(qrtr_buf, M_LKPIQMI);
+		return (-ENODEV);
+	}
+	qhdr = (struct qrtr_hdr_v1 *)qrtr_buf;
+	qhdr->dst_node_id = htole32(qnode->wire_nid);
+	ret = linuxkpi_mhi_ipcr_send(qnode->mhi_ctrl, qrtr_buf, qrtr_len);
+	sx_xunlock(&qrtr_lock);
+
+	if (ret != 0)
+		printf("linuxkpi_qmi: send req 0x%x (len=%zu) failed: %d\n",
+		    msg_id, sizeof(*hdr) + msg_len, ret);
+	free(qrtr_buf, M_LKPIQMI);
+	return (ret);
+}
