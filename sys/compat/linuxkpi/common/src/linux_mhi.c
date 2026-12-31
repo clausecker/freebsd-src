@@ -1319,6 +1319,138 @@ linuxkpi_mhi_unregister_controller(struct mhi_controller *mhi_ctrl)
 
 	pr_debug("%s: TODO\n", __func__);
 }
+static void
+mhi_sync_irqs(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_controller *mhi_ctrl;
+	int i;
+
+	if (!priv->irqs_requested)
+		return;
+	mhi_ctrl = priv->mhi_ctrl;
+	synchronize_irq(mhi_ctrl->irq[0]);
+	for (i = 0; i < priv->num_ers; i++)
+		synchronize_irq(mhi_ctrl->irq[priv->ers[i].irq_idx]);
+}
+
+static int
+mhi_boot_firmware(struct lkpi_mhi_priv *priv, uint32_t ee)
+{
+	struct mhi_controller *mhi_ctrl;
+	const struct firmware *fw;
+	const uint8_t *fw_data;
+	size_t fw_sz;
+	int ret;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	fw = NULL;
+	if (mhi_ctrl->fw_data != NULL && mhi_ctrl->fw_sz > 0) {
+		fw_data = mhi_ctrl->fw_data;
+		fw_sz = mhi_ctrl->fw_sz;
+	} else if (mhi_ctrl->fw_image != NULL) {
+		ret = request_firmware(&fw, mhi_ctrl->fw_image,
+		    mhi_ctrl->cntrl_dev);
+		if (ret != 0) {
+			printf("linuxkpi_mhi: request_firmware(%s) "
+			    "failed: %d\n", mhi_ctrl->fw_image, ret);
+			return (ret);
+		}
+		fw_data = fw->data;
+		fw_sz = fw->size;
+	} else {
+		printf("linuxkpi_mhi: no firmware provided\n");
+		return (-ENOENT);
+	}
+	if (fw_data == NULL || fw_sz == 0) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (ee == MHI_EE_PBL) {
+		ret = mhi_bhi_download_sbl(priv, fw_data, fw_sz);
+		if (ret != 0)
+			goto out;
+	}
+
+	ret = mhi_init_mmio(priv);
+	if (ret != 0)
+		goto out;
+	if (bootverbose)
+		printf("linuxkpi_mhi: M0 reached (ee=%u mhistatus=0x%x)\n",
+		    mhi_get_ee(priv), mhi_read_reg(mhi_ctrl, MHISTATUS));
+
+	if (mhi_ctrl->fbc_download) {
+		ret = mhi_bhie_download_amss(priv, fw_data, fw_sz);
+		if (ret != 0)
+			goto out;
+		mtx_lock(&priv->wake_lock);
+		mhi_wake_set_db_locked(priv, true, true);
+		mtx_unlock(&priv->wake_lock);
+	}
+	if (bootverbose)
+		printf("linuxkpi_mhi: Mission Mode reached (ee=%u "
+		    "mhistatus=0x%x)\n", mhi_get_ee(priv),
+		    mhi_read_reg(mhi_ctrl, MHISTATUS));
+out:
+	if (fw != NULL)
+		release_firmware(fw);
+	return (ret);
+}
+
+static int
+mhi_start_ipcr_chans(struct lkpi_mhi_priv *priv)
+{
+	struct mhi_controller *mhi_ctrl;
+	const struct lkpi_mhi_ipcr_ops *ops;
+	uint32_t i;
+	int ret;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	/*
+	 * Start IPCR channels and register the QRTR endpoint (ops->on_ready)
+	 * before posting RX buffers so early firmware QRTR frames cannot
+	 * arrive before the endpoint is registered.
+	 */
+	if (priv->ipcr_tx != NULL) {
+		ret = mhi_send_cmd(priv, priv->ipcr_tx->num,
+		    MHI_PKT_TYPE_START_CHAN_CMD);
+		if (ret != 0)
+			return (ret);
+		mtx_lock(&priv->ipcr_tx->lock);
+		priv->ipcr_tx->started = true;
+		mtx_unlock(&priv->ipcr_tx->lock);
+	}
+	if (priv->ipcr_rx != NULL) {
+		ret = mhi_send_cmd(priv, priv->ipcr_rx->num,
+		    MHI_PKT_TYPE_START_CHAN_CMD);
+		if (ret != 0)
+			return (ret);
+		mtx_lock(&priv->ipcr_rx->lock);
+		priv->ipcr_rx->started = true;
+		mtx_unlock(&priv->ipcr_rx->lock);
+	}
+
+	priv->powered_up = true;
+	if (mhi_ctrl->status_cb != NULL)
+		mhi_ctrl->status_cb(mhi_ctrl, MHI_CB_EE_MISSION_MODE);
+
+	if (bootverbose)
+		printf("linuxkpi_mhi: IPCR channels started, notifying QRTR\n");
+	ops = smp_load_acquire(&lkpi_mhi_ipcr_ops);
+	if (ops != NULL && ops->on_ready != NULL)
+		ops->on_ready(mhi_ctrl);
+
+	if (priv->ipcr_rx != NULL) {
+		mtx_lock(&priv->ipcr_rx->lock);
+		if (priv->ipcr_rx->started) {
+			for (i = 0; i < priv->ipcr_rx->ring.nelem - 1; i++)
+				mhi_queue_rx_buf(priv, priv->ipcr_rx);
+		}
+		mtx_unlock(&priv->ipcr_rx->lock);
+	}
+	return (0);
+}
+
 void
 linuxkpi_mhi_ipcr_register(const struct lkpi_mhi_ipcr_ops *ops)
 {
