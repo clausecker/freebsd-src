@@ -946,6 +946,170 @@ mhi_rddm_program(struct lkpi_mhi_priv *priv)
 	mhi_write_reg(mhi_ctrl, priv->bhie_off + BHIE_RXVECDB_OFFS, 1);
 }
 
+static int
+mhi_bhi_poll_sbl(struct lkpi_mhi_priv *priv, uint32_t *statusp, uint32_t *eep)
+{
+	uint32_t ee, status, tx_status;
+
+	status = mhi_read_reg(priv->mhi_ctrl, priv->bhi_off + BHI_STATUS);
+	ee = mhi_get_ee(priv);
+	*statusp = status;
+	*eep = ee;
+	tx_status = status >> BHI_STATUS_SHIFT;
+	if (tx_status == BHI_STATUS_ERROR)
+		return (-EIO);
+	if (ee == MHI_EE_SBL || ee == MHI_EE_AMSS || ee == MHI_EE_WFW)
+		return (1);
+	return (0);
+}
+
+static int
+mhi_bhi_download_sbl(struct lkpi_mhi_priv *priv, const uint8_t *fw_data,
+    size_t fw_sz)
+{
+	struct mhi_controller *mhi_ctrl;
+	uint64_t timeout_us;
+	uint32_t ee, status, timeout_ms;
+	size_t sbl_sz;
+	int poll_rc, ret;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	sbl_sz = mhi_ctrl->sbl_size != 0 ? mhi_ctrl->sbl_size : 512 * 1024;
+	if (sbl_sz > fw_sz)
+		sbl_sz = fw_sz;
+
+	priv->sbl_buf = dma_alloc_coherent(mhi_ctrl->cntrl_dev, sbl_sz,
+	    &priv->sbl_dma, GFP_KERNEL);
+	if (priv->sbl_buf == NULL)
+		return (-ENOMEM);
+	priv->sbl_sz = sbl_sz;
+	memcpy(priv->sbl_buf, fw_data, sbl_sz);
+
+	if (bootverbose)
+		printf("linuxkpi_mhi: BHI SBL dma=0x%jx sz=0x%zx fw_sz=0x%zx "
+		    "magic=0x%08x mhictrl=0x%x mhistatus=0x%x mhiver=0x%x "
+		    "chdb=0x%x erdb=0x%x\n",
+		    (uintmax_t)priv->sbl_dma, sbl_sz, fw_sz,
+		    fw_sz >= 4 ? le32dec(fw_data) : 0,
+		    mhi_read_reg(mhi_ctrl, MHICTRL),
+		    mhi_read_reg(mhi_ctrl, MHISTATUS),
+		    mhi_read_reg(mhi_ctrl, MHIVER),
+		    priv->chdb_off, priv->erdb_off);
+
+	mhi_write_reg(mhi_ctrl, priv->bhi_off + BHI_STATUS, 0);
+	mhi_write_reg(mhi_ctrl, priv->bhi_off + BHI_INTVEC, 0);
+	mhi_write_reg64(mhi_ctrl, priv->bhi_off + BHI_IMGADDR_LOW,
+	    (uint64_t)priv->sbl_dma);
+	mhi_write_reg(mhi_ctrl, priv->bhi_off + BHI_IMGSIZE, (uint32_t)sbl_sz);
+	mhi_write_reg(mhi_ctrl, priv->bhi_off + BHI_IMGTXDB, 1);
+
+	status = 0;
+	ee = MHI_EE_PBL;
+	timeout_ms = mhi_ctrl->timeout_ms != 0 ? mhi_ctrl->timeout_ms : 20000;
+	timeout_us = (uint64_t)timeout_ms * USEC_PER_MSEC;
+	ret = read_poll_timeout(mhi_bhi_poll_sbl, poll_rc, poll_rc != 0,
+	    10 * USEC_PER_MSEC, timeout_us, false, priv, &status, &ee);
+	if (poll_rc < 0) {
+		printf("linuxkpi_mhi: BHI SBL download error "
+		    "status=0x%x err=0x%x dbg=0x%x/0x%x/0x%x\n",
+		    status,
+		    mhi_read_reg(mhi_ctrl, priv->bhi_off + BHI_ERRCODE),
+		    mhi_read_reg(mhi_ctrl, priv->bhi_off + BHI_ERRDBG1),
+		    mhi_read_reg(mhi_ctrl, priv->bhi_off + BHI_ERRDBG2),
+		    mhi_read_reg(mhi_ctrl, priv->bhi_off + BHI_ERRDBG3));
+		return (poll_rc);
+	}
+	if (ret != 0) {
+		printf("linuxkpi_mhi: BHI SBL timeout (ee=%u status=0x%x)\n",
+		    ee, status);
+		return (ret);
+	}
+	if (bootverbose)
+		printf("linuxkpi_mhi: BHI SBL done (ee=%u status=0x%x "
+		    "mhictrl=0x%x mhistatus=0x%x)\n",
+		    ee, status, mhi_read_reg(mhi_ctrl, MHICTRL),
+		    mhi_read_reg(mhi_ctrl, MHISTATUS));
+	return (0);
+}
+
+static int
+mhi_bhie_poll_amss(struct lkpi_mhi_priv *priv, uint32_t *statusp, uint32_t *eep)
+{
+	uint32_t ee, status, tx_status;
+
+	status = mhi_read_reg(priv->mhi_ctrl,
+	    priv->bhie_off + BHIE_TXVECSTATUS_OFFS);
+	ee = mhi_get_ee(priv);
+	*statusp = status;
+	*eep = ee;
+	tx_status = (status >> BHIE_TXVECSTATUS_SHIFT) & BHIE_TXVECSTATUS_MASK;
+	if (tx_status == BHIE_TXVECSTATUS_ERROR)
+		return (-EIO);
+	if (tx_status == BHIE_TXVECSTATUS_COMPLETE &&
+	    (ee == MHI_EE_AMSS || ee == MHI_EE_WFW))
+		return (1);
+	return (0);
+}
+
+static int
+mhi_bhie_download_amss(struct lkpi_mhi_priv *priv, const uint8_t *fw_data,
+    size_t fw_sz)
+{
+	struct mhi_controller *mhi_ctrl;
+	uint64_t timeout_us;
+	size_t i, off, seg_len;
+	uint32_t ee, status, timeout_ms;
+	int poll_rc, ret;
+
+	mhi_ctrl = priv->mhi_ctrl;
+	seg_len = mhi_ctrl->seg_len != 0 ? mhi_ctrl->seg_len : 512 * 1024;
+	ret = mhi_bhie_vec_alloc(mhi_ctrl->cntrl_dev, fw_sz, seg_len,
+	    &priv->fbc_img);
+	if (ret != 0)
+		return (ret);
+
+	for (i = 0, off = 0; i < priv->fbc_img.nsegs; i++) {
+		memcpy(priv->fbc_img.segs[i].vaddr, fw_data + off,
+		    priv->fbc_img.segs[i].len);
+		off += priv->fbc_img.segs[i].len;
+	}
+
+	mhi_write_reg64(mhi_ctrl, priv->bhie_off + BHIE_TXVECADDR_LOW_OFFS,
+	    (uint64_t)priv->fbc_img.tbl_dma);
+	mhi_write_reg(mhi_ctrl, priv->bhie_off + BHIE_TXVECSIZE_OFFS,
+	    (uint32_t)priv->fbc_img.tbl_sz);
+	mhi_write_reg(mhi_ctrl, priv->bhie_off + BHIE_TXVECDB_OFFS, 1);
+
+	if (bootverbose)
+		printf("linuxkpi_mhi: BHIe start bhie_off=0x%x vec_dma=0x%jx "
+		    "vec_sz=0x%zx nsegs=%zu\n",
+		    priv->bhie_off, (uintmax_t)priv->fbc_img.tbl_dma,
+		    priv->fbc_img.tbl_sz, priv->fbc_img.nsegs);
+
+	status = 0;
+	ee = MHI_EE_SBL;
+	timeout_ms = mhi_ctrl->timeout_ms != 0 ? mhi_ctrl->timeout_ms : 20000;
+	timeout_us = (uint64_t)timeout_ms * USEC_PER_MSEC;
+	ret = read_poll_timeout(mhi_bhie_poll_amss, poll_rc, poll_rc != 0,
+	    10 * USEC_PER_MSEC, timeout_us, false, priv, &status, &ee);
+	if (poll_rc < 0) {
+		printf("linuxkpi_mhi: BHIe download error status=0x%x\n",
+		    status);
+		return (poll_rc);
+	}
+	if (ret != 0) {
+		printf("linuxkpi_mhi: BHIe timeout (ee=%u status=0x%x "
+		    "mhistatus=0x%x)\n",
+		    ee, status, mhi_read_reg(mhi_ctrl, MHISTATUS));
+		return (ret);
+	}
+	if (bootverbose)
+		printf("linuxkpi_mhi: BHIe done (ee=%u status=0x%x "
+		    "mhistatus=0x%x)\n",
+		    ee, status, mhi_read_reg(mhi_ctrl, MHISTATUS));
+	return (0);
+}
+
 struct mhi_controller *
 linuxkpi_mhi_alloc_controller(void)
 {
