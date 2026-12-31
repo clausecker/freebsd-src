@@ -1388,3 +1388,221 @@ qmi_decode_message(const uint8_t *buf, size_t len,
 	return (0);
 }
 
+/* -------------------------------------------------------------------------- */
+/* QMI Handle Worker & Public API                                             */
+/* -------------------------------------------------------------------------- */
+
+static void
+qmi_handle_rx_pkt(struct lkpi_qmi_priv *priv, const struct sockaddr_qrtr *sq,
+    const uint8_t *data, size_t len)
+{
+	struct sockaddr_qrtr sq_copy;
+	const struct qmi_header *hdr;
+	const struct qmi_msg_handler *h;
+	struct qmi_txn *txn;
+	void *decoded;
+	uint16_t msg_id, msg_len, txn_id;
+	int ret;
+
+	if (len < sizeof(*hdr))
+		return;
+
+	hdr = (const struct qmi_header *)data;
+	txn_id = le16toh(hdr->txn_id);
+	msg_id = le16toh(hdr->msg_id);
+	msg_len = le16toh(hdr->msg_len);
+	if (msg_len > len - sizeof(*hdr))
+		return;
+
+	mtx_lock(&priv->lock);
+	if (priv->connected &&
+	    (sq->sq_node != priv->peer_node ||
+	    sq->sq_port != priv->peer_port)) {
+		mtx_unlock(&priv->lock);
+		return;
+	}
+
+	if (hdr->type == QMI_RESPONSE) {
+		list_for_each_entry(txn, &priv->txns, list) {
+			if (txn->id == txn_id) {
+				list_del_init(&txn->list);
+				txn->result = qmi_decode_message(
+				    data + sizeof(*hdr), msg_len, txn->ei,
+				    txn->dest);
+				complete(&txn->completion);
+				break;
+			}
+		}
+		mtx_unlock(&priv->lock);
+		return;
+	}
+	mtx_unlock(&priv->lock);
+
+	if (hdr->type != QMI_INDICATION || priv->handle->handler == NULL)
+		return;
+
+	for (h = priv->handle->handler; h->fn != NULL; h++) {
+		if (h->type != QMI_INDICATION || h->msg_id != msg_id)
+			continue;
+		decoded = NULL;
+		ret = 0;
+		if (h->decoded_size > 0) {
+			decoded = malloc(h->decoded_size, M_LKPIQMI,
+			    M_WAITOK | M_ZERO);
+			ret = qmi_decode_message(data + sizeof(*hdr), msg_len,
+			    h->ei, decoded);
+		}
+		if (ret == 0) {
+			sq_copy = *sq;
+			h->fn(priv->handle, &sq_copy, NULL, decoded);
+		} else {
+			printf("linuxkpi_qmi: decode ind 0x%x failed: %d\n",
+			    msg_id, ret);
+		}
+		free(decoded, M_LKPIQMI);
+		break;
+	}
+}
+
+static void
+qmi_handle_work(struct work_struct *work)
+{
+	struct lkpi_qmi_priv *priv;
+	struct lkpi_qmi_srv_event *ev;
+	struct lkpi_qmi_rx_item *item;
+
+	priv = container_of(work, struct lkpi_qmi_priv, work);
+
+	for (;;) {
+		mtx_lock(&priv->lock);
+		ev = list_first_entry_or_null(&priv->srv_events,
+		    struct lkpi_qmi_srv_event, list);
+		if (ev != NULL)
+			list_del(&ev->list);
+		mtx_unlock(&priv->lock);
+		if (ev == NULL)
+			break;
+
+		if (ev->added) {
+			if (priv->handle->ops.new_server != NULL)
+				priv->handle->ops.new_server(priv->handle,
+				    &ev->svc);
+		} else {
+			if (priv->handle->ops.del_server != NULL)
+				priv->handle->ops.del_server(priv->handle,
+				    &ev->svc);
+		}
+		free(ev, M_LKPIQMI);
+	}
+
+	for (;;) {
+		mtx_lock(&priv->lock);
+		item = list_first_entry_or_null(&priv->rx_queue,
+		    struct lkpi_qmi_rx_item, list);
+		if (item != NULL)
+			list_del(&item->list);
+		mtx_unlock(&priv->lock);
+		if (item == NULL)
+			break;
+
+		qmi_handle_rx_pkt(priv, &item->sq, item->data, item->len);
+		free(item->data, M_LKPIQMI);
+		free(item, M_LKPIQMI);
+	}
+}
+
+int
+linuxkpi_qmi_handle_init(struct qmi_handle *handle, size_t max_msg_len,
+    const struct qmi_ops *ops, const struct qmi_msg_handler *handler)
+{
+	struct lkpi_qmi_priv *priv;
+	uint32_t port;
+	int ret;
+
+	if (handle == NULL)
+		return (-EINVAL);
+
+	priv = malloc(sizeof(*priv), M_LKPIQMI, M_WAITOK | M_ZERO);
+	priv->handle = handle;
+	priv->max_msg_len = sizeof(struct qmi_header) +
+	    (max_msg_len != 0 ? min_t(size_t, max_msg_len, UINT16_MAX) : 4096);
+	priv->next_txn_id = 1;
+	mtx_init(&priv->lock, "lkpiqmi_hdl", NULL, MTX_DEF);
+	INIT_LIST_HEAD(&priv->lookups);
+	INIT_LIST_HEAD(&priv->txns);
+	INIT_LIST_HEAD(&priv->rx_queue);
+	INIT_LIST_HEAD(&priv->srv_events);
+	INIT_WORK(&priv->work, qmi_handle_work);
+
+	handle->handler = handler;
+	if (ops != NULL)
+		handle->ops = *ops;
+	else
+		memset(&handle->ops, 0, sizeof(handle->ops));
+
+	sx_xlock(&qrtr_lock);
+	ret = qrtr_alloc_port_locked(&port);
+	if (ret != 0) {
+		sx_xunlock(&qrtr_lock);
+		mtx_destroy(&priv->lock);
+		free(priv, M_LKPIQMI);
+		return (ret);
+	}
+	priv->local_port = port;
+	handle->sock = (int)port;
+	handle->lkpi_priv = priv;
+	list_add_tail(&priv->list, &qrtr_handles);
+	sx_xunlock(&qrtr_lock);
+
+	return (0);
+}
+
+void
+linuxkpi_qmi_handle_release(struct qmi_handle *handle)
+{
+	struct lkpi_qmi_priv *priv;
+	struct lkpi_qmi_lookup *l, *ltmp;
+	struct lkpi_qmi_rx_item *item, *itmp;
+	struct lkpi_qmi_srv_event *ev, *etmp;
+
+	if (handle == NULL || handle->lkpi_priv == NULL)
+		return;
+	priv = handle->lkpi_priv;
+
+	sx_xlock(&qrtr_lock);
+	list_del(&priv->list);
+	qrtr_send_del_client_locked(priv->local_port);
+	sx_xunlock(&qrtr_lock);
+
+	mtx_lock(&priv->lock);
+	priv->closing = true;
+	qmi_fail_txns_locked(priv, -ESHUTDOWN);
+	mtx_unlock(&priv->lock);
+
+	cancel_work_sync(&priv->work);
+
+	mtx_lock(&priv->lock);
+	qmi_fail_txns_locked(priv, -ESHUTDOWN);
+	while (priv->pending_txns > 0)
+		msleep(&priv->pending_txns, &priv->lock, 0, "qmirls", 0);
+	list_for_each_entry_safe(l, ltmp, &priv->lookups, list) {
+		list_del(&l->list);
+		free(l, M_LKPIQMI);
+	}
+	list_for_each_entry_safe(item, itmp, &priv->rx_queue, list) {
+		list_del(&item->list);
+		free(item->data, M_LKPIQMI);
+		free(item, M_LKPIQMI);
+	}
+	list_for_each_entry_safe(ev, etmp, &priv->srv_events, list) {
+		list_del(&ev->list);
+		free(ev, M_LKPIQMI);
+	}
+	mtx_unlock(&priv->lock);
+
+	mtx_destroy(&priv->lock);
+	handle->lkpi_priv = NULL;
+	handle->sock = 0;
+	free(priv, M_LKPIQMI);
+}
+
